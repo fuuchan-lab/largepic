@@ -1,12 +1,12 @@
 // 貼り合わせ中の画像（タイル）の集合
 import { perf } from './perf.js';
-import { inAny, fillTileCells } from './mask.js';
-import { grayPadded } from './imageutil.js';
+import { inAny, fillTileCells, flattenGray } from './mask.js';
+import { grayPadded, decodeCrop, newCanvas, canvasToBlob, isBlank } from './imageutil.js';
 import { setValid } from './register.js';
 
 // 保存してある画像の範囲（モザイクの座標）。フレームの一部だけを保存したタイルは、フレームより小さい
 export const imgRect = (t) => ({ x: t.x + (t.ix || 0), y: t.y + (t.iy || 0), w: t.iw ?? t.w, h: t.ih ?? t.h });
-import { decodeCrop, grayOf, newCanvas, canvasToBlob, isBlank } from './imageutil.js';
+export const intersects = (a, b) => a.x < b.x + b.w && a.y < b.y + b.h && a.x + a.w > b.x && a.y + a.h > b.y;
 
 // tile: {
 //   id, x, y, w, h,          … モザイク座標（px）とサイズ
@@ -35,11 +35,7 @@ export class Mosaic {
   batchTiles(b) { return this.tiles.filter((t) => t.batch === b); }
 
   // 新しい順に n 枚を取り消す
-  removeLast(n) {
-    const list = [...this.tiles].sort((a, b) => b.id - a.id).slice(0, n);
-    for (const t of list) this.remove(t);
-    return list.length;
-  }
+  removeLast(n) { return this.removeAll([...this.tiles].sort((a, b) => b.id - a.id).slice(0, n)); }
 
   add(tile) {
     tile.id = this.nextId++;
@@ -49,22 +45,25 @@ export class Mosaic {
     return tile;
   }
 
-  remove(tile) {
-    const i = this.tiles.indexOf(tile);
-    if (i < 0) return;
-    this.tiles.splice(i, 1);
-    tile.thumb?.close?.();
-    const b = this.cache.get(tile.id);
-    b?.close?.();
-    this.cache.delete(tile.id);
-    this.fullGray = this.fullGray.filter((t) => t !== tile);
+  remove(tile) { this.removeAll([tile]); }
+
+  // まとめて取り除く（画面の更新と保存は最後に1回だけ）。戻り値: 取り除いた枚数
+  removeAll(list) {
+    const gone = new Set(list.filter((t) => this.tiles.includes(t)));
+    if (!gone.size) return 0;
+    this.tiles = this.tiles.filter((t) => !gone.has(t));
+    this.fullGray = this.fullGray.filter((t) => !gone.has(t));
+    for (const t of gone) {
+      t.thumb?.close?.();
+      this.cache.get(t.id)?.close?.();
+      this.cache.delete(t.id);
+    }
     this.changed();
+    return gone.size;
   }
 
-  clear() {
-    for (const t of [...this.tiles]) this.remove(t);
-    this.nextId = 1;
-  }
+  // 番号（id）は消しても巻き戻さない。同じ番号を使い回すと、保存済みの古い画像と取り違えるため
+  clear() { this.removeAll(this.tiles); }
 
   bringToFront(tile) {
     const i = this.tiles.indexOf(tile);
@@ -98,62 +97,41 @@ export class Mosaic {
   coverage() {
     const bb = this.bbox();
     if (!bb) return 0;
-    const n = 120;
-    const step = Math.max(bb.w, bb.h) / n;
-    let tot = 0, hit = 0;
-    for (let y = bb.y + step / 2; y < bb.y + bb.h; y += step) {
-      for (let x = bb.x + step / 2; x < bb.x + bb.w; x += step) {
-        tot++;
-        if (this.covers(x, y)) hit++;
-      }
-    }
-    return tot ? hit / tot : 0;
+    const c = Math.max(bb.w, bb.h) / 120;
+    const { g } = this._grid(bb, c, Math.max(1, Math.round(bb.w / c)), Math.max(1, Math.round(bb.h / c)));
+    let hit = 0;
+    for (let k = 0; k < g.length; k++) hit += g[k];
+    return hit / g.length;
   }
 
-  // 矩形のうち、まだどのタイルにも覆われていない割合
-  // 矩形のうち、どのタイルにも覆われていない面積（px²）と割合。
-  // 小さな抜け（穴）も見落とさないよう、細かい格子で数える。
-  // ignore: 矩形の座標系でのマスクの配列（新しいコマ自身の、記録しない領域）。そこは埋められないので数えない
-  uncoveredArea(x, y, w, h, ignore = null) {
-    const c = Math.max(3, Math.round(Math.min(w, h) / 160));
-    const gw = Math.ceil(w / c), gh = Math.ceil(h / c);
+  // 長方形 r を c px の格子に分け、覆われているマスを 1 にする。
+  // ignore: r の座標系でのマスクの配列（新しいコマ自身の、記録しない領域）。そこは埋められないので、覆われている扱いにする
+  _grid(r, c, gw = Math.ceil(r.w / c), gh = Math.ceil(r.h / c), ignore = null) {
     const g = new Uint8Array(gw * gh);
-    for (const t of this.tiles) {
-      if (!t.placed) continue;
-      const r = imgRect(t);
-      if (r.x >= x + w || r.y >= y + h || r.x + r.w <= x || r.y + r.h <= y) continue;
-      fillTileCells(g, gw, gh, x, y, c, t);
-    }
-    if (ignore && ignore.length) {
-      for (const m of ignore) {
-        for (let j = Math.max(0, Math.floor(m.y / c)); j < Math.min(gh, Math.ceil((m.y + m.h) / c)); j++) {
-          for (let i = Math.max(0, Math.floor(m.x / c)); i < Math.min(gw, Math.ceil((m.x + m.w) / c)); i++) {
-            if (inAny([m], (i + 0.5) * c, (j + 0.5) * c)) g[j * gw + i] = 1;
-          }
-        }
+    for (const t of this.tiles) if (t.placed && intersects(imgRect(t), r)) fillTileCells(g, gw, gh, r.x, r.y, c, t);
+    for (const m of ignore || []) {
+      const j1 = Math.min(gh, Math.ceil((m.y + m.h) / c)), i1 = Math.min(gw, Math.ceil((m.x + m.w) / c));
+      for (let j = Math.max(0, Math.floor(m.y / c)); j < j1; j++) {
+        for (let i = Math.max(0, Math.floor(m.x / c)); i < i1; i++) if (inAny([m], (i + 0.5) * c, (j + 0.5) * c)) g[j * gw + i] = 1;
       }
     }
+    return { g, gw, gh };
+  }
+
+  // 矩形のうち、どのタイルにも覆われていない面積（px²）と割合。小さな抜け（穴）も見落とさないよう、細かい格子で数える
+  uncoveredArea(x, y, w, h, ignore = null) {
+    const c = Math.max(3, Math.round(Math.min(w, h) / 160));
+    const { g } = this._grid({ x, y, w, h }, c, undefined, undefined, ignore);
     let miss = 0;
     for (let k = 0; k < g.length; k++) if (!g[k]) miss++;
-    const area = miss * c * c;
-    return { area, frac: miss / g.length };
+    return { area: miss * c * c, frac: miss / g.length };
   }
 
   // 新しいフレーム (x, y, w, h) のうち、まだどのタイルにも覆われていない部分を囲む長方形（フレームの座標）。
   // その部分だけを保存すれば足りる。ほとんど全部が新しいとき（8割以上）や、判定できないときは null（全体を保存）。
   newRegion(x, y, w, h, ignore = null) {
     const c = Math.max(4, Math.round(Math.min(w, h) / 120));
-    const gw = Math.ceil(w / c), gh = Math.ceil(h / c);
-    const g = new Uint8Array(gw * gh);
-    for (const t of this.tiles) {
-      if (!t.placed) continue;
-      const r = imgRect(t);
-      if (r.x >= x + w || r.y >= y + h || r.x + r.w <= x || r.y + r.h <= y) continue;
-      fillTileCells(g, gw, gh, x, y, c, t);
-    }
-    if (ignore && ignore.length) {
-      for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) if (inAny(ignore, (i + 0.5) * c, (j + 0.5) * c)) g[j * gw + i] = 1;
-    }
+    const { g, gw, gh } = this._grid({ x, y, w, h }, c, undefined, undefined, ignore);
     let i0 = gw, j0 = gh, i1 = -1, j1 = -1, miss = 0;
     for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
       if (g[j * gw + i]) continue;
@@ -168,27 +146,33 @@ export class Mosaic {
     return { x: Math.floor(rx), y: Math.floor(ry), w: Math.ceil(rw), h: Math.ceil(rh) };
   }
 
-  uncoveredFraction(x, y, w, h) {
-    const n = 12;
-    let miss = 0;
-    for (let j = 0; j < n; j++) {
-      for (let i = 0; i < n; i++) {
-        if (!this.covers(x + (i + 0.5) * w / n, y + (j + 0.5) * h / n)) miss++;
-      }
-    }
-    return miss / (n * n);
-  }
-
   hitTest(x, y) {
     for (let i = this.tiles.length - 1; i >= 0; i--) {
-      const t = this.tiles[i];
-      if (x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h) return t;
+      const r = imgRect(this.tiles[i]);   // 絵がある所だけに反応する
+      if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return this.tiles[i];
     }
     return null;
   }
 
   // ---- フル解像度 ----
   loadFull(tile) { return decodeCrop(tile.src, tile.sx, tile.sy, tile.iw ?? tile.w, tile.ih ?? tile.h); }
+
+  // 読み込みに失敗した（真っ黒になった）画像か。もともと暗い絵なら、サムネイルも暗いので失敗とみなさない
+  isBroken(bmp, tile) { return isBlank(bmp) && !isBlank(tile.thumb); }
+
+  // 書き出し用：元の解像度の画像。読み込めないタイルは、黒く抜けないようサムネイルで代用する。使い終わったら close() する
+  async loadForExport(tile) {
+    if (!tile.fullBad) {
+      try {
+        const bmp = await this.loadFull(tile);
+        if (!this.isBroken(bmp, tile)) return bmp;
+        bmp.close?.();
+      } catch (e) { console.warn('元の画像を読み込めません', tile.id, e); }
+      tile.fullBad = true;
+      this.warn?.('一部の画像を高解像度で読み込めませんでした');
+    }
+    return createImageBitmap(tile.thumb);
+  }
 
   getFullCached(tile) {
     if (tile.fullBad) return null;
@@ -208,7 +192,7 @@ export class Mosaic {
     this.loadFull(tile).then((bmp) => {
       this.loading.delete(tile.id);
       if (!this.tiles.includes(tile)) { bmp.close?.(); return; }
-      if (isBlank(bmp)) {
+      if (this.isBroken(bmp, tile)) {
         // 保存した画像の読み込みに失敗（真っ黒）。サムネイルで表示を続ける
         bmp.close?.();
         tile.fullBad = true;
@@ -229,17 +213,19 @@ export class Mosaic {
   // 位置合わせ用のフル解像度グレースケールを用意する（メモリ節約のため少数だけ保持）
   async ensureFullGray(tile) {
     if (!tile.feat.full && !tile.grayBad) {
-      const bmp = this.cache.get(tile.id) || await perf.time('fullGray.decode', () => this.loadFull(tile));
-      if (isBlank(bmp)) {
+      const cached = this.cache.get(tile.id);
+      const bmp = cached || await perf.time('fullGray.decode', () => this.loadFull(tile));
+      if (this.isBroken(bmp, tile)) {
         // 読み込み失敗（真っ黒）の画像で位置合わせしても合わないので、粗い解像度だけで合わせる
         tile.grayBad = true; tile.fullBad = true;
         this.warn?.('一部の画像を高解像度で読み込めませんでした');
       } else {
         // 位置合わせの座標はフレーム全体にそろえる（フレームの一部だけ保存しているタイルは、保存していない所をならす）
         tile.feat.full = { data: grayPadded(bmp, tile.w, tile.h, tile.ix || 0, tile.iy || 0), w: tile.w, h: tile.h, scale: 1 };
+        if (tile.masks) flattenGray(tile.feat.full.data, tile.w, tile.h, tile.masks);   // 透明にした所が黒い模様として残らないように
         if (tile.iw != null && (tile.iw !== tile.w || tile.ih !== tile.h)) setValid({ f: tile.feat.full }, tile.ix || 0, tile.iy || 0, tile.iw, tile.ih);
       }
-      if (!this.cache.has(tile.id)) bmp.close?.();
+      if (!cached) bmp.close?.();
     }
     this.touchFullGray(tile);
   }
@@ -270,15 +256,15 @@ export class Mosaic {
     }
     if (background !== 'transparent') { ctx.fillStyle = background; ctx.fillRect(0, 0, W, H); }
     ctx.imageSmoothingQuality = 'high';
-    const tiles = this.placed().filter((t) =>
-      imgRect(t).x < bb.x + bb.w && imgRect(t).y < bb.y + bb.h && imgRect(t).x + imgRect(t).w > bb.x && imgRect(t).y + imgRect(t).h > bb.y);
+    const tiles = this.placed().filter((t) => intersects(imgRect(t), bb));
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
       const useThumb = scale <= t.thumbScale;
-      const bmp = useThumb ? t.thumb : (this.cache.get(t.id) || await this.loadFull(t));
+      const shared = useThumb ? t.thumb : this.cache.get(t.id);
+      const bmp = shared || await this.loadForExport(t);
       const r = imgRect(t);
       ctx.drawImage(bmp, (r.x - bb.x) * scale, (r.y - bb.y) * scale, r.w * scale, r.h * scale);
-      if (!useThumb && !this.cache.has(t.id)) bmp.close?.();
+      if (!shared) bmp.close?.();
       onProgress?.((i + 1) / tiles.length);
     }
     return c;

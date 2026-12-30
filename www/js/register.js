@@ -49,13 +49,51 @@ function fft1d(re, im, n, inverse, off = 0) {
   }
 }
 
-// nx×ny の2次元FFT。行は連続したメモリなのでそのまま変換し、列は転置して同じ処理にする（コピーが少なく速い）
-function fft2d(re, im, nx, ny, inverse) {
-  for (let y = 0; y < ny; y++) fft1d(re, im, nx, inverse, y * nx);
-  const tr = new Float64Array(nx * ny), ti = new Float64Array(nx * ny);
-  for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) { tr[x * ny + y] = re[y * nx + x]; ti[x * ny + y] = im[y * nx + x]; }
-  for (let x = 0; x < nx; x++) fft1d(tr, ti, ny, inverse, x * ny);
-  for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) { re[y * nx + x] = tr[x * ny + y]; im[y * nx + x] = ti[x * ny + y]; }
+// 実数画像の2次元FFT。実数の変換結果は左右対称（共役）なので、半分（kx = 0..nx/2）だけを計算して持つ。
+//  - 行は2行ずつ「実部・虚部」に詰めて1回で変換する。全部 0 の行（h 以降の余白）は計算しない
+//  - 結果は列（kx）ごとに連続した並び [kx * ny + ky]。メモリ節約のため Float32 で保持する
+function rfft2d(real, nx, ny, h = ny) {
+  const K = (nx >> 1) + 1;
+  const re = new Float64Array(K * ny), im = new Float64Array(K * ny);
+  const zr = new Float64Array(nx), zi = new Float64Array(nx);
+  for (let y = 0; y < h; y += 2) {
+    const o = y * nx;
+    for (let x = 0; x < nx; x++) { zr[x] = real[o + x]; zi[x] = real[o + nx + x]; }
+    fft1d(zr, zi, nx, false);
+    for (let k = 0; k < K; k++) {
+      const m = (nx - k) & (nx - 1), a = k * ny + y;
+      re[a] = (zr[k] + zr[m]) / 2; im[a] = (zi[k] - zi[m]) / 2;
+      re[a + 1] = (zi[k] + zi[m]) / 2; im[a + 1] = (zr[m] - zr[k]) / 2;
+    }
+  }
+  for (let k = 0; k < K; k++) fft1d(re, im, ny, false, k * ny);
+  return { re: Float32Array.from(re), im: Float32Array.from(im) };
+}
+
+// 位相相関：A × conj(B) を大きさ 1 にそろえて逆変換する（rfft2d の結果どうし）。戻り値は nx×ny の実数
+function phaseCorrelate(fa, fb, nx, ny) {
+  const K = (nx >> 1) + 1, n = K * ny;
+  const re = new Float64Array(n), im = new Float64Array(n);
+  const ar = fa.re, ai = fa.im, br = fb.re, bi = fb.im;
+  for (let i = 0; i < n; i++) {
+    const r = ar[i] * br[i] + ai[i] * bi[i], m = ai[i] * br[i] - ar[i] * bi[i];
+    const mag = Math.sqrt(r * r + m * m) + 1e-9;
+    re[i] = r / mag; im[i] = m / mag;
+  }
+  for (let k = 0; k < K; k++) fft1d(re, im, ny, true, k * ny);
+  const out = new Float32Array(nx * ny);
+  const zr = new Float64Array(nx), zi = new Float64Array(nx);
+  for (let y = 0; y < ny; y += 2) {
+    for (let k = 0; k < K; k++) {
+      const a = k * ny + y, m = (nx - k) & (nx - 1);
+      const pr = re[a], pi = im[a], qr = re[a + 1], qi = im[a + 1];
+      zr[k] = pr - qi; zi[k] = pi + qr;
+      if (m !== k) { zr[m] = pr + qi; zi[m] = qr - pi; }
+    }
+    fft1d(zr, zi, nx, true);
+    out.set(zr, y * nx); out.set(zi, (y + 1) * nx);
+  }
+  return out;
 }
 
 const nextPow2 = (v) => { let n = 1; while (n < v) n <<= 1; return n; };
@@ -103,7 +141,15 @@ export function scalesFor(w, h) {
   return { coarse: Math.min(1, 160 / m), mid: Math.min(1, 640 / m) };
 }
 
-// 輝度を「エッジ強調+平均0」にしたテーパー付き画像をFFT
+// 端を滑らかに 0 へ落とす重み（i: 位置, n: 長さ, t: 端の幅）
+const taper = (i, n, t) => (i < t ? 0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / t)
+  : i >= n - t ? 0.5 - 0.5 * Math.cos(Math.PI * (n - i - 0.5) / t) : 1);
+
+// 変換結果は使い回すが、タイルが何百枚もあるとメモリを圧迫するので、古いものから捨てる（要るときに作り直す）
+const SPECTRA_MAX = 128;
+const spectra = [];
+
+// 平均を 0 にし、端をならした画像の FFT
 function coarseSpectrum(f, nx, ny) {
   const key = nx + 'x' + ny;
   if (f._fft && f._fft.key === key) return f._fft;
@@ -111,23 +157,19 @@ function coarseSpectrum(f, nx, ny) {
   let mean = 0;
   for (let i = 0; i < w * h; i++) mean += data[i];
   mean /= w * h;
-  const re = new Float64Array(nx * ny), im = new Float64Array(nx * ny);
+  const real = new Float64Array(nx * ny);
   const tx = Math.max(2, Math.round(w * 0.1)), ty = Math.max(2, Math.round(h * 0.1));
-  const tap = (i, n, t) => {
-    if (i < t) return 0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / t);
-    if (i >= n - t) return 0.5 - 0.5 * Math.cos(Math.PI * (n - i - 0.5) / t);
-    return 1;
-  };
   const wx = new Float64Array(w);
-  for (let x = 0; x < w; x++) wx[x] = tap(x, w, tx);
+  for (let x = 0; x < w; x++) wx[x] = taper(x, w, tx);
   for (let y = 0; y < h; y++) {
-    const wy = tap(y, h, ty);
+    const wy = taper(y, h, ty);
     for (let x = 0; x < w; x++) {
-      re[y * nx + x] = (data[y * w + x] - mean) * wy * wx[x];
+      real[y * nx + x] = (data[y * w + x] - mean) * wy * wx[x];
     }
   }
-  fft2d(re, im, nx, ny, false);
-  f._fft = { key, re, im };
+  if (!f._fft) spectra.push(f);
+  f._fft = { key, ...rfft2d(real, nx, ny, h) };
+  while (spectra.length > SPECTRA_MAX) spectra.shift()._fft = null;
   return f._fft;
 }
 
@@ -163,7 +205,6 @@ function computeEdgeDensity(L, x0, y0, x1, y1) {
 }
 
 // ---------- NCC ----------
-// b を a 座標の (dx,dy) に置いたときの重なり部分の正規化相互相関
 // 画像の一部だけを保存しているタイル用：本物の画素がある範囲（その階層の座標）を feat の各階層に記録する
 export function setValid(feat, ix, iy, iw, ih) {
   for (const k of Object.keys(feat)) {
@@ -174,13 +215,30 @@ export function setValid(feat, ix, iy, iw, ih) {
   }
 }
 
-export function ncc(A, B, dx, dy, stride = 1) {
-  let x0 = Math.max(0, dx), y0 = Math.max(0, dy);
-  let x1 = Math.min(A.w, dx + B.w), y1 = Math.min(A.h, dy + B.h);
-  if (A.valid) { x0 = Math.max(x0, A.valid.x0); y0 = Math.max(y0, A.valid.y0); x1 = Math.min(x1, A.valid.x1); y1 = Math.min(y1, A.valid.y1); }
-  if (B.valid) { x0 = Math.max(x0, B.valid.x0 + dx); y0 = Math.max(y0, B.valid.y0 + dy); x1 = Math.min(x1, B.valid.x1 + dx); y1 = Math.min(y1, B.valid.y1 + dy); }
-  if (x1 - x0 < 4 || y1 - y0 < 4) return { score: -1, overlap: 0 };
-  const a = A.data, b = B.data, aw = A.w, bw = B.w;
+// 重なり部分の和（合計・二乗和・積和）。画素が整数（全解像度の Uint8Array）のときは、行ごとに整数で足すと速い。
+// 型ごとに関数を分けるのは、混ざるとブラウザの最適化が効かなくなるため。結果は sums に入れる（毎回の確保を避ける）
+const sums = { n: 0, sa: 0, sb: 0, saa: 0, sbb: 0, sab: 0 };
+function sumBytes(a, b, aw, bw, dx, dy, x0, y0, x1, y1, stride) {
+  let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+  // 32 ビット整数であふれないよう、1回に足すのは 30000 点まで（255² × 30000 < 2³¹）
+  const chunk = 30000 * stride;
+  for (let y = y0; y < y1; y += stride) {
+    const ao = y * aw, bo = (y - dy) * bw - dx;
+    for (let xs = x0; xs < x1; xs += chunk) {
+      const xe = Math.min(x1, xs + chunk);
+      let ra = 0, rb = 0, raa = 0, rbb = 0, rab = 0;
+      for (let x = xs; x < xe; x += stride) {
+        const va = a[ao + x], vb = b[bo + x];
+        ra = (ra + va) | 0; rb = (rb + vb) | 0;
+        raa = (raa + Math.imul(va, va)) | 0; rbb = (rbb + Math.imul(vb, vb)) | 0; rab = (rab + Math.imul(va, vb)) | 0;
+      }
+      sa += ra; sb += rb; saa += raa; sbb += rbb; sab += rab;
+    }
+    n += Math.ceil((x1 - x0) / stride);
+  }
+  sums.n = n; sums.sa = sa; sums.sb = sb; sums.saa = saa; sums.sbb = sbb; sums.sab = sab;
+}
+function sumFloats(a, b, aw, bw, dx, dy, x0, y0, x1, y1, stride) {
   let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
   for (let y = y0; y < y1; y += stride) {
     const ao = y * aw, bo = (y - dy) * bw - dx;
@@ -190,19 +248,33 @@ export function ncc(A, B, dx, dy, stride = 1) {
       n++;
     }
   }
+  sums.n = n; sums.sa = sa; sums.sb = sb; sums.saa = saa; sums.sbb = sbb; sums.sab = sab;
+}
+const isBytes = (d) => d instanceof Uint8Array || d instanceof Uint8ClampedArray;
+
+// b を a 座標の (dx,dy) に置いたときの重なり部分の正規化相互相関
+export function ncc(A, B, dx, dy, stride = 1) {
+  let x0 = Math.max(0, dx), y0 = Math.max(0, dy);
+  let x1 = Math.min(A.w, dx + B.w), y1 = Math.min(A.h, dy + B.h);
+  if (A.valid) { x0 = Math.max(x0, A.valid.x0); y0 = Math.max(y0, A.valid.y0); x1 = Math.min(x1, A.valid.x1); y1 = Math.min(y1, A.valid.y1); }
+  if (B.valid) { x0 = Math.max(x0, B.valid.x0 + dx); y0 = Math.max(y0, B.valid.y0 + dy); x1 = Math.min(x1, B.valid.x1 + dx); y1 = Math.min(y1, B.valid.y1 + dy); }
+  if (x1 - x0 < 4 || y1 - y0 < 4) return { score: -1, overlap: 0 };
+  (isBytes(A.data) && isBytes(B.data) ? sumBytes : sumFloats)(A.data, B.data, A.w, B.w, dx, dy, x0, y0, x1, y1, stride);
+  const { n, sa, sb, saa, sbb, sab } = sums;
   const overlap = ((x1 - x0) * (y1 - y0)) / Math.min(A.w * A.h, B.w * B.h);
   const va = saa - sa * sa / n, vb = sbb - sb * sb / n;
   if (va <= 1e-6 * n || vb <= 1e-6 * n) return { score: 0, overlap, raw: 0, texture: 0 };
 
-  // 平坦性チェック改善：エッジ密度を考慮
-  let flatScore = Math.min(1, Math.sqrt(Math.min(va, vb) / n) / 2.5);
-  const edgeA = computeEdgeDensity(A, x0, y0, x1, y1);
-  const edgeB = computeEdgeDensity(B, x0 - dx, y0 - dy, x1 - dx, y1 - dy);
-  if (edgeA > 0.05 || edgeB > 0.05) flatScore = Math.min(1, flatScore + 0.3);
+  // 模様が弱い（平坦な）重なりは割り引く。エッジが多ければ少し戻す。
+  // 十分に模様があるとき（地図のほとんど）は補正の必要がないので、重いエッジの計算をしない
+  const texture = Math.sqrt(Math.min(va, vb) / n);
+  let flatScore = Math.min(1, texture / 2.5);
+  if (flatScore < 1 && (computeEdgeDensity(A, x0, y0, x1, y1) > 0.05
+    || computeEdgeDensity(B, x0 - dx, y0 - dy, x1 - dx, y1 - dy) > 0.05)) flatScore = Math.min(1, flatScore + 0.3);
 
   const raw = (sab - sa * sb / n) / Math.sqrt(va * vb);
   // raw: 平坦さの補正をしない純粋な相関 ／ texture: 重なり部分の模様の強さ（標準偏差）
-  return { score: raw * flatScore, overlap, raw, texture: Math.sqrt(Math.min(va, vb) / n) };
+  return { score: raw * flatScore, overlap, raw, texture };
 }
 
 function strideFor(area) {
@@ -255,24 +327,15 @@ function coarseCandidates(a, b, opts) {
   const f = 1 + (opts.maxShift ?? 1);
   const nx = nextPow2(Math.ceil(Math.max(A.w, B.w) * f)), ny = nextPow2(Math.ceil(Math.max(A.h, B.h) * f));
   const fa = coarseSpectrum(a, nx, ny), fb = coarseSpectrum(b, nx, ny);
-  const n = nx * ny;
-  const re = new Float64Array(n), im = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    // A * conj(B)
-    const r = fa.re[i] * fb.re[i] + fa.im[i] * fb.im[i];
-    const m = fa.im[i] * fb.re[i] - fa.re[i] * fb.im[i];
-    const mag = Math.hypot(r, m) + 1e-9;
-    re[i] = r / mag; im[i] = m / mag;
-  }
-  fft2d(re, im, nx, ny, true);
+  const corr = phaseCorrelate(fa, fb, nx, ny);
 
   // 上位ピーク
   const K = opts.candidates ?? 10;
   const peaks = [];
   const cap = K * 4;
   let minV = -Infinity;   // 上位 cap 個のうち最小の値（これ以下は調べない）
-  for (let i = 0, n = nx * ny; i < n; i++) {
-    const v = re[i];
+  for (let i = 0; i < corr.length; i++) {
+    const v = corr[i];
     if (v <= minV) continue;
     peaks.push({ x: i % nx, y: (i / nx) | 0, v });
     if (peaks.length >= cap) {
@@ -303,18 +366,17 @@ function coarseCandidates(a, b, opts) {
   scored.sort((p, q) => q.adj - p.adj);
   if (opts.prior && scored.length) {
     const t = scored[0];
-    const sn = snapToPrior(A, A, B, t.dx, t.dy, { dx: opts.prior.dx * A.scale, dy: opts.prior.dy * A.scale }, { stride: 1 });
+    const sn = snapToPrior(A, B, t.dx, t.dy, { dx: opts.prior.dx * A.scale, dy: opts.prior.dy * A.scale }, { stride: 1 });
     t.dx = sn.dx; t.dy = sn.dy;
   }
   return scored;
 }
 
-
 // 開口問題への対処：海岸線や等高線のような「一本の線」しか映っていないと、線に沿ってずらしても
 // 同じくらいよく合ってしまい、位置が決まらない。その向き（合い方がほとんど変わらない範囲）では、
 // 測定値ではなく直前の動き（prior）に最も近い位置を選ぶ（等速で動いたと見なす）。
-// L: 位置合わせに使う解像度の画像 {data,w,h}、(dx,dy): 今の推定、prior: 期待する移動量（同じ単位）
-function snapToPrior(L, A, B, dx, dy, prior, { range = 0.45, stride = 2, tol = 0.04 } = {}) {
+// A, B: 位置合わせに使う解像度の画像 {data,w,h}、(dx,dy): 今の推定、prior: 期待する移動量（同じ単位）
+function snapToPrior(A, B, dx, dy, prior, { range = 0.45, stride = 2, tol = 0.04 } = {}) {
   if (!prior) return { dx, dy };
   const base = ncc(A, B, dx, dy, stride);
   if (!(base.raw > 0.3)) return { dx, dy };
@@ -375,7 +437,7 @@ export function register(a, b, opts = {}) {
   if (best && opts.prior && a.mid && b.mid) {
     const m = a.mid.scale;
     const dxm = Math.round(best.dx * m), dym = Math.round(best.dy * m);
-    const sn = snapToPrior(a.mid, a.mid, b.mid, dxm, dym, { dx: opts.prior.dx * m, dy: opts.prior.dy * m });
+    const sn = snapToPrior(a.mid, b.mid, dxm, dym, { dx: opts.prior.dx * m, dy: opts.prior.dy * m });
     if (sn.dx !== dxm || sn.dy !== dym) {
       const nx = Math.round(best.dx + (sn.dx - dxm) / m), ny = Math.round(best.dy + (sn.dy - dym) / m);
       const fine = (a.full && b.full)
@@ -408,24 +470,24 @@ function logPolar(f) {
   if (f._lp) return f._lp;
   const { data, w, h } = f.coarse;
   const N = FM_N;
-  const re = new Float64Array(N * N), im = new Float64Array(N * N);
+  const real = new Float64Array(N * N);
   let mean = 0;
   for (let i = 0; i < w * h; i++) mean += data[i];
   mean /= w * h;
   const tx = Math.max(2, Math.round(w * 0.15)), ty = Math.max(2, Math.round(h * 0.15));
-  const tap = (i, n, t) => (i < t ? 0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / t)
-    : i >= n - t ? 0.5 - 0.5 * Math.cos(Math.PI * (n - i - 0.5) / t) : 1);
   const ox = (N - w) >> 1, oy = (N - h) >> 1;
   for (let y = 0; y < h; y++) {
-    const wy = tap(y, h, ty);
-    for (let x = 0; x < w; x++) re[(y + oy) * N + x + ox] = (data[y * w + x] - mean) * wy * tap(x, w, tx);
+    const wy = taper(y, h, ty);
+    for (let x = 0; x < w; x++) real[(y + oy) * N + x + ox] = (data[y * w + x] - mean) * wy * taper(x, w, tx);
   }
-  fft2d(re, im, N, N, false);
+  const { re, im } = rfft2d(real, N, N);
   const mag = new Float32Array(N * N);
   for (let y = 0; y < N; y++) {
-    for (let x = 0; x < N; x++) {
-      const i = y * N + x;
-      mag[((y + N / 2) % N) * N + (x + N / 2) % N] = Math.log(1 + Math.hypot(re[i], im[i]));
+    for (let x = 0; x <= N / 2; x++) {
+      const i = x * N + y;
+      const v = Math.log(1 + Math.sqrt(re[i] * re[i] + im[i] * im[i]));
+      mag[((y + N / 2) % N) * N + (x + N / 2) % N] = v;
+      if (x) mag[((N - y + N / 2) % N) * N + N / 2 - x] = v;   // 左半分は点対称
     }
   }
   const out = new Float64Array(FM_A * FM_R);
@@ -476,10 +538,6 @@ function warpGray(img, phi, k) {
   return { data: out, w, h, scale: img.scale };
 }
 
-// b が a に対して回転・拡大縮小していないかを調べる。
-// 戻り値: { angle: 度（b を a に重ねるために回す角。-180〜180）, scale: b を a に重ねるための倍率, score } か null
-//   scale < 1 … b のほうが拡大されている（ズームインした）／ scale > 1 … 縮小されている
-// opts.minAngle (度) / opts.minScale (比率の差) 未満の違いは「なし」として null を返す
 // 模様の豊かさ：粗い画像で勾配が大きい画素の割合（海や空白が多いと小さい）
 export function richness(f) {
   if (f._rich != null) return f._rich;
@@ -494,25 +552,17 @@ export function richness(f) {
   return (f._rich = n / ((w - 2) * (h - 2)));
 }
 
+// b が a に対して回転・拡大縮小していないかを調べる。
+// 戻り値: { angle: 度（b を a に重ねるために回す角。-180〜180）, scale: b を a に重ねるための倍率, score } か null
+//   scale < 1 … b のほうが拡大されている（ズームインした）／ scale > 1 … 縮小されている
+// opts.minAngle (度) / opts.minScale (比率の差) 未満の違いは「なし」として null を返す
 export function diagnoseTransform(a, b, opts = {}) {
   // 模様の少ない画像（海など）では回転・拡大の推定が偶然の一致になりやすいので、診断しない
   const minRich = opts.minRichness ?? 0.05;
   if (richness(a) < minRich || richness(b) < minRich) return null;
   const minAngle = opts.minAngle ?? 3, minScale = opts.minScale ?? 0.04;
   const la = logPolar(a), lb = logPolar(b);
-  const re = new Float64Array(FM_A * FM_R), im = new Float64Array(FM_A * FM_R);
-  {
-    const ar = Float64Array.from(la), ai = new Float64Array(la.length);
-    const br = Float64Array.from(lb), bi = new Float64Array(lb.length);
-    fft2d(ar, ai, FM_R, FM_A, false);
-    fft2d(br, bi, FM_R, FM_A, false);
-    for (let i = 0; i < re.length; i++) {
-      const r = ar[i] * br[i] + ai[i] * bi[i], m = ai[i] * br[i] - ar[i] * bi[i];
-      const mag = Math.hypot(r, m) + 1e-9;
-      re[i] = r / mag; im[i] = m / mag;
-    }
-    fft2d(re, im, FM_R, FM_A, true);
-  }
+  const re = phaseCorrelate(rfft2d(la, FM_R, FM_A), rfft2d(lb, FM_R, FM_A), FM_R, FM_A);
   // 上位ピークを何本か候補にする
   const peaks = [];
   for (let y = 0; y < FM_A; y++) {

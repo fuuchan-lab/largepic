@@ -1,4 +1,8 @@
 // 画像まわりの小物
+import { perf } from './perf.js';
+import { maskPxList, flattenGray } from './mask.js';
+import { yieldNow } from './awake.js';
+
 export const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) ||
   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 export const isMobile = isIOS || /Android|Mobile/.test(navigator.userAgent);
@@ -25,8 +29,6 @@ function toGray(d, n) {
 let work = null;
 // source を切り抜いて作業用キャンバスに描き、グレースケールも返す
 // （キャンバスは使い回すので、必要なら呼び出し側ですぐ使うこと）
-import { perf } from './perf.js';
-import { maskPxList, flattenGray } from './mask.js';
 export function grabFrame(source, sw, sh, crop, masks = null) {
   return perf.timeSync('grab', () => grabFrameImpl(source, sw, sh, crop, masks));
 }
@@ -127,5 +129,4 @@ export async function decodeCrop(blob, sx, sy, w, h) {
   return bmp;
 }
 
-import { yieldNow } from './awake.js';
 export const nextFrame = yieldNow;   // 裏のタブでも間引かれない待ち方（awake.js）

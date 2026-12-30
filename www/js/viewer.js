@@ -111,19 +111,22 @@ export class ImageViewer {
         this.oy = a.oy0 + (a.oy1 - a.oy0) * e;
         if (p >= 1) this.anim = null; else more = true;
       } else if (Math.hypot(this.vel.x, this.vel.y) > 0.05) {
-        this.ox += this.vel.x * 16; this.oy += this.vel.y * 16;   // 慣性（px/ms × 16ms）
-        this.vel.x *= 0.94; this.vel.y *= 0.94;
+        // 慣性（px/ms × 経過時間）。120Hz の画面でも同じ速さで流れるよう、経過時間で計算する
+        const dt = Math.min(50, Math.max(1, now - (this.lastTick || now - 16))), f = Math.pow(0.94, dt / 16);
+        this.ox += this.vel.x * dt; this.oy += this.vel.y * dt;
+        this.vel.x *= f; this.vel.y *= f;
         more = true;
       }
       this.clamp();
       this.draw();
+      this.lastTick = more ? now : 0;
       if (more) this.tick();
     });
   }
 
   draw() {
     if (!this.source) return;
-    const dpr = this.dpr || 1, ctx = this.canvas.getContext('2d');
+    const dpr = this.dpr || 1, ctx = this.canvas.getContext('2d', { alpha: false });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = '#0d0f12';
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
@@ -165,7 +168,7 @@ export class ImageViewer {
         this.s = s; this.ox = m.x - ix * s; this.oy = m.y - iy * s;
         this.pinch = { d, m };
         this.moved = true;
-        this.draw();
+        this.requestDraw();
         return;
       }
       if (Math.hypot(p.x - this.track.p.x, p.y - this.track.p.y) > 6) this.moved = true;
@@ -175,7 +178,7 @@ export class ImageViewer {
       this.vel = { x: 0.7 * this.vel.x + 0.3 * (p.x - prev.x) / dt, y: 0.7 * this.vel.y + 0.3 * (p.y - prev.y) / dt };
       this.track.t = now;
       this.clamp();
-      this.draw();
+      this.requestDraw();   // 指の動きは1画面に何度も届くので、描くのは1画面1回にする
     });
 
     const end = (e) => {
@@ -206,13 +209,13 @@ export class ImageViewer {
       e.preventDefault();
       const p = pos(e);
       this.anim = null;
-      if (e.shiftKey) { this.ox -= e.deltaY; this.clamp(); this.draw(); return; }
+      if (e.shiftKey) { this.ox -= e.deltaY; this.clamp(); this.requestDraw(); return; }
       const k = e.deltaMode ? 0.05 : (e.ctrlKey ? 0.01 : 0.0016);
       const s = Math.min(this.maxScale, Math.max(this.minScale, this.s * Math.exp(-e.deltaY * k)));
       const ix = (p.x - this.ox) / this.s, iy = (p.y - this.oy) / this.s;
       this.s = s; this.ox = p.x - ix * s; this.oy = p.y - iy * s;
       this.clamp();
-      this.draw();
+      this.requestDraw();
     }, { passive: false });
 
     c.addEventListener('dblclick', (e) => {

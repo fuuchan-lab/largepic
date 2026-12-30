@@ -4,7 +4,7 @@
 //     L1/…, L2/… … 1/2, 1/4, … に縮小したタイル（全体を速く表示するため）
 //   ZIP なので、ふつうのアプリで展開してタイル画像をそのまま取り出すこともできる。
 import { newCanvas, canvasToBlob, decodeBitmap } from './imageutil.js';
-import { imgRect } from './mosaic.js';
+import { imgRect, intersects } from './mosaic.js';
 
 export const TILE_FORMAT = 'largepic-tiles';
 
@@ -30,6 +30,10 @@ export class ZipWriter {
   async add(name, blob) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const nameBytes = new TextEncoder().encode(name);
+    // ふつうの ZIP の上限（4GB・65535 ファイル）。超えると壊れたファイルになるので、作る前に止める
+    if (this.offset + bytes.length > 0xf0000000 || this.entries.length >= 65000) {
+      throw new Error('分割保存の上限（約4GB）を超えました。範囲を分けるか、小さいサイズで保存してください');
+    }
     const crc = crc32(bytes);
     const h = new DataView(new ArrayBuffer(30));
     h.setUint32(0, 0x04034b50, true);
@@ -106,12 +110,10 @@ export class ZipReader {
     const e = this.map.get(name);
     if (!e) return null;
     if (e.method !== 0) throw new Error('圧縮された ZIP には対応していません');
-    const h = new DataView(await this.blob_(e.off, 30));
+    const h = new DataView(await this.file.slice(e.off, e.off + 30).arrayBuffer());
     const start = e.off + 30 + h.getUint16(26, true) + h.getUint16(28, true);
-    return this.blob_slice(start, e.size, type);
+    return this.file.slice(start, start + e.size, type);
   }
-  blob_(off, n) { return this.file.slice(off, off + n).arrayBuffer(); }
-  blob_slice(start, n, type) { return this.file.slice(start, start + n, type); }
 }
 
 export async function isZip(blob) {
@@ -151,12 +153,11 @@ export async function exportTiles(mosaic, {
   const tick = () => onProgress?.(++done / total);
 
   // --- レベル 0：元の解像度（PNG、劣化なし） ---
-  const tiles = mosaic.placed().filter((t) =>
-    imgRect(t).x < bb.x + bb.w && imgRect(t).y < bb.y + bb.h && imgRect(t).x + imgRect(t).w > bb.x && imgRect(t).y + imgRect(t).h > bb.y);
+  const tiles = mosaic.placed().filter((t) => intersects(imgRect(t), bb));
   const decoded = new Map();
   const bitmapOf = async (t) => {
     if (decoded.has(t.id)) { const v = decoded.get(t.id); decoded.delete(t.id); decoded.set(t.id, v); return v; }
-    const v = await mosaic.loadFull(t);   // 画面表示用のキャッシュとは別に読み込む（途中で閉じられないように）
+    const v = await mosaic.loadForExport(t);   // 画面表示用のキャッシュとは別に読み込む（途中で閉じられないように）
     decoded.set(t.id, v);
     while (decoded.size > 10) {
       const [k, old] = decoded.entries().next().value;

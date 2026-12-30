@@ -1,22 +1,19 @@
-import { imgRect } from './mosaic.js';
 // モザイクの表示と、指・マウスでの操作（パン／ピンチ／タイルのドラッグ）
+import { imgRect, intersects } from './mosaic.js';
 
-const bgColors = { black: '#000', gray: '#333', white: '#f5f5f5' };
-function getBgFill(ctx, bgColor = 'black') {
-  return bgColors[bgColor] || bgColors.black;
-}
+const BG = { black: '#000', gray: '#333', white: '#f5f5f5' };
 
 // 全体図（ミニマップ・別窓用）
 // region を渡すとその範囲を表示する。戻り値は表示変換 { s, ox, oy }
-export function drawOverview(canvas, mosaic, { viewRect, liveRect, lost, region, bgColor } = {}) {
+export function drawOverview(canvas, mosaic, { viewRect, liveRect, lost, region } = {}) {
   const dpr = window.devicePixelRatio || 1;
   const cw = canvas.clientWidth || canvas.width / dpr, ch = canvas.clientHeight || canvas.height / dpr;
   if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
     canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
   }
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });   // 背景まで塗るので透明は不要（合成が軽くなる）
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = getBgFill(ctx, bgColor);
+  ctx.fillStyle = BG.black;
   ctx.fillRect(0, 0, cw, ch);
   let bb = region || mosaic.bbox(true);
   if (!bb) return null;
@@ -28,13 +25,12 @@ export function drawOverview(canvas, mosaic, { viewRect, liveRect, lost, region,
   const pad = 6;
   const s = Math.min((cw - pad * 2) / bb.w, (ch - pad * 2) / bb.h);
   const ox = (cw - bb.w * s) / 2 - bb.x * s, oy = (ch - bb.h * s) / 2 - bb.y * s;
-  const pb = mosaic.bbox();
   for (const t of mosaic.tiles) {
     const r = imgRect(t);
     ctx.drawImage(t.thumb, ox + r.x * s, oy + r.y * s, r.w * s, r.h * s);
     if (!t.placed) {
       ctx.strokeStyle = '#ff4d4d'; ctx.lineWidth = 1.5;
-      ctx.strokeRect(ox + t.x * s, oy + t.y * s, t.w * s, t.h * s);
+      ctx.strokeRect(ox + r.x * s, oy + r.y * s, r.w * s, r.h * s);
     }
   }
   if (viewRect) {
@@ -67,8 +63,6 @@ export class View {
     this._bind();
     new ResizeObserver(() => this.resize()).observe(canvas);
   }
-
-  redraw() { this.draw(); }
 
   resize() {
     const dpr = window.devicePixelRatio || 1;
@@ -120,7 +114,7 @@ export class View {
   _draw() {
     const { canvas, mosaic } = this;
     const dpr = this.dpr || 1;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#1a1d22';
     ctx.fillRect(0, 0, this.cw, this.ch);
@@ -129,29 +123,30 @@ export class View {
 
     const bb = mosaic.bbox();
     if (bb) {
-      ctx.fillStyle = getBgFill(ctx, this.getBgColor());
+      ctx.fillStyle = BG[this.getBgColor()] || BG.black;
       ctx.fillRect(sx(bb.x), sy(bb.y), bb.w * s, bb.h * s);
     }
     ctx.imageSmoothingQuality = 'high';
     const v = this.visibleRect();
+    const box = (t) => { const r = imgRect(t); ctx.strokeRect(sx(r.x), sy(r.y), r.w * s, r.h * s); };   // 絵がある範囲の枠
     for (const t of mosaic.tiles) {
-      if (t.x > v.x + v.w || t.y > v.y + v.h || t.x + t.w < v.x || t.y + t.h < v.y) continue;
+      const r = imgRect(t);
+      if (!intersects(r, v)) continue;
       let img = t.thumb;
       if (s * dpr > t.thumbScale * 1.15) img = mosaic.getFullCached(t) || t.thumb;
       ctx.globalAlpha = t.placed ? 1 : 0.85;
       try {
-        const r = imgRect(t);
         ctx.drawImage(img, sx(r.x), sy(r.y), r.w * s, r.h * s);
-      } catch (e) {
+      } catch {
         // 閉じられた画像など。サムネイルで描き直し、それもだめならこのタイルだけ飛ばす
         mosaic.cache.delete(t.id);
-        try { const r = imgRect(t); ctx.drawImage(t.thumb, sx(r.x), sy(r.y), r.w * s, r.h * s); } catch { /* skip */ }
+        try { ctx.drawImage(t.thumb, sx(r.x), sy(r.y), r.w * s, r.h * s); } catch { /* skip */ }
       }
       ctx.globalAlpha = 1;
       if (!t.placed) {
         ctx.setLineDash([8, 6]);
         ctx.strokeStyle = '#ff4d4d'; ctx.lineWidth = 2;
-        ctx.strokeRect(sx(t.x), sy(t.y), t.w * s, t.h * s);
+        box(t);
         ctx.setLineDash([]);
       }
     }
@@ -165,18 +160,18 @@ export class View {
       // 位置に自信のないタイル（海など模様の少ない所）はオレンジの点線で示す
       ctx.setLineDash([6, 5]);
       ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 2;
-      for (const t of mosaic.tiles) if (t.weak && t.placed) ctx.strokeRect(sx(t.x), sy(t.y), t.w * s, t.h * s);
+      for (const t of mosaic.tiles) if (t.weak && t.placed) box(t);
       ctx.setLineDash([]);
       for (const t of mosaic.tiles) {
         if (t === this.selected) continue;
         ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 1;
-        ctx.strokeRect(sx(t.x), sy(t.y), t.w * s, t.h * s);
+        box(t);
       }
     }
     if (this.selected) {
       const t = this.selected;
       ctx.strokeStyle = '#ffb020'; ctx.lineWidth = 3;
-      ctx.strokeRect(sx(t.x), sy(t.y), t.w * s, t.h * s);
+      box(t);
     }
     if (this.liveRect) {
       const r = this.liveRect;
@@ -207,8 +202,9 @@ export class View {
         this.gesture = { start: p, last: p, t: performance.now(), moved: false, drag: null };
         if (this.mode === 'adjust') {
           const w = this.toWorld(p.x, p.y);
-          const hit = (this.selected && w.x >= this.selected.x && w.x < this.selected.x + this.selected.w &&
-            w.y >= this.selected.y && w.y < this.selected.y + this.selected.h) ? this.selected : this.mosaic.hitTest(w.x, w.y);
+          const sr = this.selected && imgRect(this.selected);
+          const hit = sr && w.x >= sr.x && w.x < sr.x + sr.w && w.y >= sr.y && w.y < sr.y + sr.h
+            ? this.selected : this.mosaic.hitTest(w.x, w.y);
           if (hit) {
             this.selected = hit;
             this.gesture.drag = { tile: hit, x0: hit.x, y0: hit.y, w0: w };

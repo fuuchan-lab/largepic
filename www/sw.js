@@ -1,10 +1,13 @@
 // オフラインでも開けるようにアプリ本体をキャッシュ（ネット優先）
-const CACHE = 'largepic-v2';
-const FILES = ['./', 'index.html', 'css/style.css', 'js/app.js', 'js/mosaic.js', 'js/view.js', 'js/stitcher.js',
-  'js/register.js', 'js/imageutil.js', 'js/cropdialog.js', 'js/store.js', 'js/analyze.js', 'js/viewer.js', 'js/viewer-sources.js', 'js/tiles.js', 'js/library.js', 'js/awake.js', 'js/jobs.js', 'js/mask.js', 'js/perf.js', 'js/trim.js', 'js/native.js',
-  'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-32.png', 'icons/icon-180.png'];
+// ファイルを追加・削除したら FILES も直すこと（test/sw.test.mjs が漏れを調べる）
+const CACHE = 'largepic-v3';
+const FILES = ['./', 'index.html', 'css/style.css', 'manifest.webmanifest',
+  'icons/icon-192.png', 'icons/icon-32.png', 'icons/icon-180.png',
+  ...['analyze', 'app', 'awake', 'config', 'cropdialog', 'drive', 'imageutil', 'jobs', 'library', 'mask', 'mosaic', 'native', 'optimize',
+    'perf', 'register', 'stitcher', 'store', 'tiles', 'trim', 'view', 'viewer-sources', 'viewer'].map((n) => `js/${n}.js`)];
+
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
@@ -12,9 +15,13 @@ self.addEventListener('activate', (e) => {
 });
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
-  e.respondWith(fetch(e.request).then((r) => {
-    const copy = r.clone();
-    caches.open(CACHE).then((c) => c.put(e.request, copy));
+  // no-cache：ブラウザが覚えている古いファイルを、必ずサーバーに確かめてから使う。
+  // これがないと、更新の直後に新しいファイルと古いファイルが混ざり、起動や取り込みがエラーになる
+  e.respondWith(fetch(e.request.url, { cache: 'no-cache', credentials: 'same-origin' }).then((r) => {
+    if (r.ok) {
+      const copy = r.clone();
+      e.waitUntil(caches.open(CACHE).then((c) => c.put(e.request.url, copy)));
+    }
     return r;
-  }).catch(() => caches.match(e.request)));
+  }).catch(async () => (await caches.match(e.request.url, { ignoreSearch: true })) || Response.error()));
 });

@@ -25,15 +25,17 @@ function makeGrabber(video, crop, masks = null) {
   const r = cropRect(video.videoWidth, video.videoHeight, crop);
   const sc = Math.min(1, ANALYSIS_SIDE / Math.max(r.w, r.h));   // 解析用の画像は小さくてよい（位置の細かい合わせは本番の取り込みでやる）
   const cw = Math.max(8, Math.round(r.w * sc)), ch = Math.max(8, Math.round(r.h * sc));
-  const cv = newCanvas(cw, ch);
-  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  // 縮小と読み出しは CPU 側のキャンバスで行う。GPU 側と途中で切り替えると縮小のしかたが変わり、回転の検出が不安定になる
+  const ctx = newCanvas(cw, ch).getContext('2d', { willReadFrequently: true, alpha: false });
   ctx.imageSmoothingQuality = 'medium';
   const ms = maskPxList(masks, cw, ch, 1);   // 記録しない領域は、解析でも使わない
   return {
     w: r.w, h: r.h, scale: cw / r.w,
     grab() {
-      ctx.drawImage(video, r.sx, r.sy, r.w, r.h, 0, 0, cw, ch);
-      const d = ctx.getImageData(0, 0, cw, ch).data;
+      const d = perf.timeSync('analysis.grab', () => {
+        ctx.drawImage(video, r.sx, r.sy, r.w, r.h, 0, 0, cw, ch);
+        return ctx.getImageData(0, 0, cw, ch).data;
+      });
       const g = new Float32Array(cw * ch);
       for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) / 256;
       if (ms.length) flattenGray(g, cw, ch, ms);
@@ -53,7 +55,7 @@ async function collectByPlayback(video, grabber, { start, end, step, onProgress,
   video.playbackRate = 2;
   try { await video.play(); } catch { video.playbackRate = prevRate; return false; }
   return new Promise((resolve) => {
-    let last = -Infinity, lastCb = performance.now(), finished = false, lastMedia = -Infinity;
+    let last = -Infinity, lastCb = performance.now(), finished = false;
     const finish = (val) => {
       if (finished) return;
       finished = true;
@@ -70,7 +72,6 @@ async function collectByPlayback(video, grabber, { start, end, step, onProgress,
       if (finished) return;
       lastCb = performance.now();
       const t = meta.mediaTime;
-      lastMedia = t;
       if (t - last >= step * 0.9 && t >= start - 1e-3 && t <= end + 1e-3) {
         const t0 = performance.now();
         onSample({ t, feat: grabber.grab() });
@@ -112,7 +113,7 @@ async function collectBySeek(video, grabber, { start, end, step, onProgress, isC
 }
 
 // 解析：サンプルごとの位置（区間ごとの相対座標）を求める
-// 戻り値: { samples: [{t, x, y, seg, speed}], w, h, brokenFraction }
+// 戻り値: { samples: [{t, x, y, seg, speed}], w, h, mode, brokenFraction }
 export async function analyzeVideo(video, crop, opts) {
   const grabber = makeGrabber(video, crop, opts.masks);
   const step = opts.step ?? 0.1;
@@ -241,21 +242,28 @@ export function makeKeyReader(video, grabFull, seek) {
     async get(t) {
       if (t >= video.duration - 1e-3) return bySeek(t, '(last)');   // 動画の最後のコマは、シークで確実に取る
       if (broken || video.currentTime > t + 0.02) return bySeek(t, broken ? '(broken)' : '(back)');   // すでに過ぎた時刻（逆戻り）はシーク
-      return new Promise((resolve) => {
-        let done = false, lastCb = performance.now();
-        const finish = (v) => { if (done) return; done = true; clearInterval(watch); resolve(v); };
-        const fallback = async () => { broken = true; finish(await bySeek(t, '(fallback)')); };
+      return new Promise((resolve, reject) => {
+        let settled = false, lastCb = performance.now();
+        // 結果は1回だけ決める。シークに切り替えたあとで、遅れて来たコールバックが動画を動かさないようにする
+        const settle = (make) => {
+          if (settled) return;
+          settled = true;
+          clearInterval(watch);
+          Promise.resolve().then(make).then(resolve, reject);
+        };
+        const fallback = () => settle(() => { broken = true; return bySeek(t, '(fallback)'); });
         // 3 秒コールバックが来なければ、シークに切り替える
         const watch = setInterval(() => { if (performance.now() - lastCb > 3000) fallback(); }, 500);
-        const cb = async (now, meta) => {
-          if (done) return;
+        const cb = (now, meta) => {
+          if (settled) return;
           lastCb = performance.now();
           if (meta.mediaTime >= t - 1e-3) {
             video.pause();
             // 目的のコマから大きくずれた（コマが飛んだ）ときは、正確にシークし直す
-            if (meta.mediaTime - t > 0.04) return finish(await bySeek(t, '(skip)'));
+            if (meta.mediaTime - t > 0.04) return settle(() => bySeek(t, '(skip)'));
             perf.add('key.byPlay', 0);
-            return finish(grabFull());
+            const frame = grabFull();   // 次のコマに替わらないうちに取り込む
+            return settle(() => frame);
           }
           // 目的のコマが遠いうちは速く、近づいたらゆっくり（コマを飛ばさないため）
           const remain = t - meta.mediaTime;

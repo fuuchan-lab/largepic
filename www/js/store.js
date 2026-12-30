@@ -43,20 +43,26 @@ export class ProjectStore {
     this.saving = Promise.resolve();
   }
 
-  // 変更のたびに呼ぶ（まとめて保存）
+  // 変更のたびに呼ぶ（まとめて保存）。取り込み中のように変更が続いても、必ず一定時間ごとに保存する
   schedule() {
-    if (!this.enabled) return;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => { this.saving = this.save().catch((e) => console.warn('save failed', e)); }, 600);
+    if (!this.enabled || this.timer) return;
+    this.timer = setTimeout(() => { this.flush().catch((e) => console.warn('save failed', e)); }, 600);
+  }
+
+  // 保存と消去は順番に1つずつ行う（消去のあとに、古い保存が終わって復活するのを防ぐ）
+  _queue(fn) {
+    const p = this.saving.then(fn);
+    this.saving = p.catch(() => {});
+    return p;
   }
 
   async flush() {
     clearTimeout(this.timer);
-    await this.saving;
-    if (this.enabled) await this.save();
+    this.timer = 0;
+    if (this.enabled) await this._queue(() => this._save());
   }
 
-  async save() {
+  async _save() {
     const db = await open();
     const tiles = this.mosaic.tiles;
     const ids = new Set(tiles.map((t) => t.id));
@@ -116,18 +122,18 @@ export class ProjectStore {
       let bmp = null;
       const iw = m.iw ?? m.w, ih = m.ih ?? m.h;   // フレームの一部だけを保存したタイルは、その大きさ
       try { bmp = await decodeCrop(src, m.sx, m.sy, iw, ih); } catch { /* 下で代替 */ }
-      if (!bmp || isBlank(bmp)) {
+      const pv = (!bmp || isBlank(bmp)) && preview ? await decodeBitmap(preview) : null;
+      if (!bmp && !pv) continue;
+      if (pv && !(bmp && isBlank(pv))) {   // プレビューも真っ黒なら、もともと暗い絵なので元画像をそのまま使う
         // 元画像を読み込めない（真っ黒）→ プレビューから復元して位置合わせは粗い解像度で行う
         bmp?.close?.();
         bad = true;
-        if (!preview) continue;
-        const pv = await decodeBitmap(preview);
         const c = newCanvas(iw, ih);
         c.getContext('2d').drawImage(pv, 0, 0, iw, ih);
-        pv.close?.();
         bmp = await createImageBitmap(c);
         c.width = c.height = 0;
       }
+      pv?.close?.();
       const gray = grayPadded(bmp, m.w, m.h, m.ix || 0, m.iy || 0);
       // 旧形式（mask が1つ）の保存データも読めるようにする
       const ms = m.masks || (m.mask ? [m.mask] : null);
@@ -150,11 +156,15 @@ export class ProjectStore {
 
   async clear() {
     if (!this.enabled) return;
-    const db = await open();
-    await tx(db, ['meta', 'blobs'], 'readwrite', (t) => {
-      t.objectStore('meta').clear();
-      t.objectStore('blobs').clear();
+    clearTimeout(this.timer);
+    this.timer = 0;
+    await this._queue(async () => {
+      const db = await open();
+      await tx(db, ['meta', 'blobs'], 'readwrite', (t) => {
+        t.objectStore('meta').clear();
+        t.objectStore('blobs').clear();
+      });
+      this.saved.clear();
     });
-    this.saved.clear();
   }
 }

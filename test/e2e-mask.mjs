@@ -176,7 +176,7 @@ check(Math.abs(info.bb.w - (39 * 18 + 390)) <= 20 && Math.abs(info.bb.h - (23 * 
 const diff = await page.evaluate(async (cands) => {
   const { mosaic } = window.largepic;
   const c = await mosaic.exportCanvas({ scale: 1 });
-  const bb = mosaic.bbox(), t1 = mosaic.tiles.find((t) => t.id === 1);
+  const bb = mosaic.bbox(), t1 = mosaic.tiles.reduce((p, q) => (q.id < p.id ? q : p));
   const a = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   let best = 1e9;
   for (const [x0, y0] of cands) {

@@ -4,6 +4,7 @@ import { makeFeatures, register, registerNear, coarseMatch, diagnoseTransform, n
 import { makeThumb, canvasToBlob, nextFrame, newCanvas } from './imageutil.js';
 import { perf } from './perf.js';
 import { punchMask } from './mask.js';
+import { imgRect } from './mosaic.js';
 
 const overlapArea = (a, b) =>
   Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) *
@@ -80,12 +81,13 @@ export class Stitcher {
     return best;
   }
 
-  // 矩形と重なっている配置済みタイル（重なりの大きい順）
-  overlapping(x, y, w, h) {
+  // 矩形と重なっている配置済みタイル（重なりの大きい順）。minFrac: 矩形に対する重なりの割合の下限
+  // 一部だけ保存したタイルで、保存していない所の画素がもう無いもの（再読み込み後など）は、保存した範囲で数える
+  overlapping(x, y, w, h, minFrac = 0.05, level = 'mid') {
     const rect = { x, y, w, h };
     return this.mosaic.placed()
-      .map((t) => ({ t, a: overlapArea(rect, t) }))
-      .filter((o) => o.a > 0.05 * w * h)
+      .map((t) => ({ t, a: overlapArea(rect, t.feat[level] && !t.feat[level].valid ? t : imgRect(t)) }))
+      .filter((o) => o.a > minFrac * w * h)
       .sort((p, q) => q.a - p.a)
       .map((o) => o.t);
   }
@@ -93,14 +95,8 @@ export class Stitcher {
   // 位置 (x,y) に置くと、重なる既存タイルと絵が食い違う（矛盾する）か調べる。
   // 重なり部分に十分な模様があるのに相関が低いときだけ矛盾とみなす（無地の海などでは判断しない）。
   conflictAt(feat, x, y) {
-    const rect = { x, y, w: feat.w, h: feat.h };
-    const list = this.mosaic.placed()
-      .map((t) => ({ t, a: overlapArea(rect, t) }))
-      .filter((o) => o.a > 0.12 * feat.w * feat.h)
-      .sort((p, q) => q.a - p.a)
-      .slice(0, 4);
     let worst = null;
-    for (const { t } of list) {
+    for (const t of this.overlapping(x, y, feat.w, feat.h, 0.12).slice(0, 4)) {
       const k = t.feat.mid.scale;
       const r = ncc(t.feat.mid, feat.mid, Math.round((x - t.x) * k), Math.round((y - t.y) * k), 1);
       if (r.overlap >= 0.12 && r.texture >= 12 && r.raw < this.settings.conflictBelow) {
@@ -116,16 +112,10 @@ export class Stitcher {
   }
 
   async _refineAt(feat, x, y, radius, exclude = null) {
-    const rect = { x, y, w: feat.w, h: feat.h };
-    const others = this.mosaic.placed()
-      .filter((t) => t !== exclude)
-      .map((t) => ({ t, a: overlapArea(rect, t) }))
-      .filter((o) => o.a > 0.03 * feat.w * feat.h)
-      .sort((p, q) => q.a - p.a)
-      .slice(0, 3);
+    const others = this.overlapping(x, y, feat.w, feat.h, 0.03, 'full').filter((t) => t !== exclude).slice(0, 3);
     let best = null;
     const links = [];
-    for (const { t } of others) {
+    for (const t of others) {
       await this.mosaic.ensureFullGray(t);
       let r = registerNear(t.feat, feat, x - t.x, y - t.y, radius);
       if (r && r.score >= this.threshold * 0.9 && (r.dx !== x - t.x || r.dy !== y - t.y)) {
@@ -200,7 +190,6 @@ export class Tracker {
     this.vel = null;
     this.lost = true;
     this.stats = { added: 0, lost: 0, frames: 0 };
-    this.posHistory = [];  // 位置履歴（整合性チェック用）
     this.ignoreConflicts = 0;
     this.lostRun = 0;        // 連続して位置を見失った回数
     this.everTracked = false; // この取り込みで一度でも位置をつかめたか
@@ -384,25 +373,8 @@ export class Tracker {
         if (over && this.checkTransform(over.feat, feat)) return this.transformResult(rectAt(this.pos));
       }
 
-      // 複数フレーム整合性チェック：過去のフレームとの一貫性を確認
-      if (this.posHistory.length >= 2) {
-        const prev = this.posHistory[this.posHistory.length - 1];
-        const prevprev = this.posHistory[this.posHistory.length - 2];
-        const expectedDx = prev.x - prevprev.x;
-        const expectedDy = prev.y - prevprev.y;
-        const actualDx = this.pos.x - prev.x;
-        const actualDy = this.pos.y - prev.y;
-        const divergence = Math.hypot(actualDx - expectedDx, actualDy - expectedDy);
-        // 予想の2倍以上ずれている場合は警告レベルを上げる
-        if (divergence > Math.max(8, small * 0.2)) {
-          // 信頼度を低下させつつも取り込む（手動調整の対象にする）
-        }
-      }
-
       // 位置の確からしさ：既存タイルと直接合わせられたらその値、なければ直前のコマとの値
       const conf = fix ? fix.score : (this.lastScore ?? 0);
-      this.posHistory.push({ ...this.pos });
-      if (this.posHistory.length > 10) this.posHistory.shift();  // 履歴は最大10フレーム保持
 
       // 既存の部分と絵が食い違うなら、取り込まずに知らせる（そのまま続けるとずれが広がる）
       if (this.ignoreConflicts > 0) this.ignoreConflicts--;

@@ -13,6 +13,7 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
   font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; -webkit-text-size-adjust: 100%; }
 body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; overscroll-behavior: none; }
+[hidden] { display: none !important; }   /* button などの display 指定より優先する */
 button, .button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid #39424d;
   border-radius: 10px; padding: 9px 14px; cursor: pointer; text-decoration: none; display: inline-block; -webkit-tap-highlight-color: transparent; }
 button:active, .button:active { transform: translateY(1px); }

@@ -76,7 +76,7 @@ await page.waitForFunction(() => !document.querySelector('#dlgProgress').open &&
 const tiles = await page.evaluate(() => window.largepic.mosaic.tiles.map((t) => ({ id: t.id, x: t.x, y: t.y, placed: t.placed })));
 console.log(tiles);
 // 期待される相対位置（1枚目基準）
-const t0 = tiles.find((t) => t.id === 1);
+const t0 = tiles.reduce((p, q) => (q.id < p.id ? q : p));
 let posOk = true;
 for (const t of tiles) {
   const e = pos[t.id - 1];
@@ -173,7 +173,7 @@ const vdiff = await page.evaluate(async (cands) => {
   const { mosaic } = window.largepic;
   const c = await mosaic.exportCanvas({ scale: 1 });
   const bb = mosaic.bbox();
-  const t1 = mosaic.tiles.find((t) => t.id === 1);
+  const t1 = mosaic.tiles.reduce((p, q) => (q.id < p.id ? q : p));
   const a = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   let best = 1e9;
   for (const [x0, y0] of cands) {
@@ -230,7 +230,7 @@ const dB = await page.evaluate(async (cands) => {
   const { mosaic } = window.largepic;
   const c = await mosaic.exportCanvas({ scale: 1 });
   const bb = mosaic.bbox();
-  const t1 = mosaic.tiles.find((t) => t.id === 1);
+  const t1 = mosaic.tiles.reduce((p, q) => (q.id < p.id ? q : p));
   const a = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   let best = 1e9;
   for (const [x0, y0] of cands) {

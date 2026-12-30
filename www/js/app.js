@@ -5,6 +5,7 @@ import { analyzeVideo, selectKeyframes, makeKeyReader, detectStatic } from './an
 import { ImageViewer } from './viewer.js';
 import { exportTiles } from './tiles.js';
 import { library } from './library.js';
+import { driveEnabled, prepareDrive, uploadToDrive, listDrive, downloadFromDrive } from './drive.js';
 import { keepAwake, sleep } from './awake.js';
 import { jobs } from './jobs.js';
 import { perf } from './perf.js';
@@ -18,7 +19,7 @@ import { isNative, nativePlatform, webPlatform, ScreenRecorder, nativeFileToBlob
 
 const $ = (s) => document.querySelector(s);
 const APP = 'largepic';
-const APP_VERSION = '2026-10-04.1';  // 画面で確認できる版番号（設定の下）
+const APP_VERSION = '2026-12-30.1';  // 画面で確認できる版番号（設定の下）
 
 // ---------- 設定 ----------
 const DEFAULTS = {
@@ -40,6 +41,7 @@ function loadSettings() {
   }
 }
 const settings = loadSettings();
+delete settings.fullScan;   // 廃止した設定
 function saveSettings() {
   try { localStorage.setItem(APP + '.settings', JSON.stringify(settings)); } catch { /* 無視 */ }
 }
@@ -50,6 +52,7 @@ const view = new View($('#view'), mosaic, () => settings.bgColor);
 const stitcher = new Stitcher(mosaic, settings);
 const store = new ProjectStore(mosaic);
 const mini = $('#mini');
+let lastOpt = null;   // 直前の「全体を最適化」（取り消し用）
 let busy = false;
 let imageCropConfirmed = false;
 
@@ -96,7 +99,7 @@ view.onViewChange = drawMini;
 let warned = 0;
 mosaic.warn = (msg) => { if (Date.now() - warned > 8000) { warned = Date.now(); toast(msg, 5000); } };
 mosaic.onChange((kind) => {
-  if (kind !== 'redraw') { updateStats(); store.schedule(); }
+  if (kind !== 'redraw') { updateStats(); store.schedule(); setLastOpt(null); }   // 並びが変わったら、最適化の「取り消し」は無効
   view.draw();
 });
 mini.addEventListener('click', () => view.fit());
@@ -107,9 +110,9 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- 進捗ダイアログ ----------
 const prog = {
-  cancelled: false,
+  cancelled: false, drawn: 0,
   open(title) {
-    this.cancelled = false;
+    this.cancelled = false; this.drawn = 0;
     $('#progTitle').textContent = title;
     $('#progBar').value = 0;
     $('#progText').textContent = '';
@@ -119,6 +122,10 @@ const prog = {
     document.title = `(${Math.round(v * 100)}%) LargePic`;   // 別のタブにいても、タブの名前で進み具合が分かる
     $('#progBar').value = v;
     if (text != null) $('#progText').textContent = text;
+    // 小さな全体図は、進捗のたびではなく、間隔をあけて描く（タイルが多いと重いため）
+    const now = performance.now();
+    if (now - this.drawn < 150 && v < 1) return;
+    this.drawn = now;
     drawOverview($('#progMini'), mosaic, { liveRect, lost: liveLost });
   },
   close() { document.title = '画像つなぎ LargePic'; if ($('#dlgProgress').open) $('#dlgProgress').close(); },
@@ -164,7 +171,7 @@ function resolveConflict(r, where, batch) {
       resolve(act);
     };
     $('#cfUndo3').onclick = () => { const n = mosaic.removeLast(Math.min(3, mine)); toast(`直前の${n}枚を取り消しました`); done('stop'); };
-    $('#cfUndoAll').onclick = () => { for (const t of mosaic.batchTiles(batch)) mosaic.remove(t); toast('この取り込み分を取り消しました'); done('stop'); };
+    $('#cfUndoAll').onclick = () => { mosaic.removeAll(mosaic.batchTiles(batch)); toast('この取り込み分を取り消しました'); done('stop'); };
     $('#cfBackSave').disabled = mine < 1;
     $('#cfBackSave').onclick = () => { mosaic.removeLast(1); pendingExport = true; done('stop'); };
     $('#cfKeep').onclick = () => done('stop');
@@ -196,7 +203,7 @@ function resolveLost(where, batch, tracker = null) {
     $('#lsBack').onclick = () => { mosaic.removeLast(1); pendingExport = true; toast('一つ前に戻しました'); done('stop'); };
     $('#lsSave').onclick = () => { pendingExport = true; done('stop'); };
     $('#lsContinue').onclick = () => done('continue');
-    $('#lsUndo').onclick = () => { for (const t of mosaic.batchTiles(batch)) mosaic.remove(t); toast('この取り込み分を取り消しました'); done('stop'); };
+    $('#lsUndo').onclick = () => { mosaic.removeAll(mosaic.batchTiles(batch)); toast('この取り込み分を取り消しました'); done('stop'); };
     dlg.oncancel = (e) => { e.preventDefault(); };
     dlg.showModal();
   });
@@ -218,7 +225,7 @@ function shouldStopLost(tracker, r, limit) {
 }
 
 async function askCrop(kind, source, sw, sh, opts) {
-  const r = await editCrop($('#dlgCrop'), source, sw, sh, settings.crops[kind], { ...opts, masks: settings.masks, detect: opts && opts.video ? (crop, cb) => detectStatic(opts.video, crop, { start: opts.start ?? 0, end: opts.video.duration, seek: seek0, ...cb }) : null });
+  const r = await editCrop($('#dlgCrop'), source, sw, sh, settings.crops[kind], { ...opts, masks: settings.masks, detect: opts && opts.video ? (crop, cb) => detectStatic(opts.video, crop, { start: opts.start ?? 0, end: opts.video.duration, seek, ...cb }) : null });
   if (!r) return null;
   settings.crops[kind] = r.crop;
   settings.masks = r.masks;
@@ -233,6 +240,7 @@ async function addImages(files) {
   mosaic.newBatch();
   files = [...files].sort((a, b) => (a.lastModified - b.lastModified) || a.name.localeCompare(b.name, undefined, { numeric: true }));
   const counts = { placed: 0, unplaced: 0, first: 0 };
+  let failed = null;
   try {
     let crop = settings.crops.image;
     const wasEmpty = !mosaic.tiles.length;
@@ -258,12 +266,13 @@ async function addImages(files) {
     }
   } catch (err) {
     console.error(err);
-    toast('エラー: ' + err.message, 5000);
+    failed = err;
   } finally {
     prog.close();
     setBusy(false);
   }
   view.fit();
+  if (failed) return toast(`エラー: ${failed.message}（${counts.placed + counts.first + counts.unplaced}枚は取り込み済み）`, 7000);
   const ok = counts.placed + counts.first;
   if (counts.unplaced) {
     toast(`${ok}枚をつなげました。${counts.unplaced}枚は位置が分からなかったので右側に置きました（✥調整でドラッグ）`, 6000);
@@ -275,23 +284,24 @@ async function addImages(files) {
 // ---------- 動画 ----------
 function waitEvent(el, ev, ms = 8000) {
   return new Promise((res, rej) => {
-    const t = setTimeout(() => { el.removeEventListener(ev, f); rej(new Error(ev + ' timeout')); }, ms);
-    const f = () => { clearTimeout(t); res(); };
-    el.addEventListener(ev, f, { once: true });
+    const finish = (fn) => () => { clearTimeout(t); el.removeEventListener(ev, ok); el.removeEventListener('error', ng); fn(); };
+    const ok = finish(res);
+    const ng = finish(() => rej(new Error('この動画は読み込めませんでした（対応していない形式か、ファイルが壊れています）')));
+    const t = setTimeout(finish(() => rej(new Error('動画の読み込みが時間内に終わりませんでした。もう一度お試しください'))), ms);
+    el.addEventListener(ev, ok);
+    el.addEventListener('error', ng);
   });
 }
 
 async function seek(video, t) {
-  return perf.time('seek', () => seek0(video, t));
-}
-async function seek0(video, t) {
   if (Math.abs(video.currentTime - t) < 1e-3) return;
-  const p = waitEvent(video, 'seeked');
-  video.currentTime = t;
-  await p;
+  for (let i = 0; ; i++) {
+    const p = waitEvent(video, 'seeked');
+    video.currentTime = t;
+    try { return await p; } catch (e) { if (i || video.error) throw e; }   // 時間切れは1回だけやり直す
+  }
 }
 
-let pendingWarn = null;
 // 直前の動画取り込みの記録（診断情報としてコピーできる）
 const importLog = { events: [] };
 // file: File または Blob（ネイティブの録画ファイル）
@@ -302,9 +312,10 @@ async function addVideo(file, resume = null) {
   const url = URL.createObjectURL(file);
   const wasEmpty = resume ? resume.wasEmpty : !mosaic.tiles.length;
   const batch = resume ? resume.batch : mosaic.newBatch();
-  let jobActive = false;
+  let jobActive = false, saving = null, pendingWarn = null;
   const t0Import = Date.now();
   importLog.events = [];
+  for (const k of ['error', 'analysisError', 'analysis', 'keyframes', 'lastKeyT', 'optimize', 'perf', 'stats']) delete importLog[k];   // 前回の記録を残さない
   perf.reset();
   Object.assign(importLog, { batch, file: file.name || '(blob)', size: file.size, startedAt: new Date().toISOString(), tilesBefore: mosaic.tiles.length });
   try {
@@ -329,101 +340,92 @@ async function addVideo(file, resume = null) {
     // 1) 事前解析：縮小した画像でスクロールの経路をたどり、取り込むコマ（キーフレーム）だけを選ぶ
     let keys = resume ? resume.keys : null;
     let fallbackWhy = '';
-    try {
-      if (resume) throw new Error('RESUME');   // 続きの取り込み：解析はやり直さない
-      if (settings.fullScan) throw new Error('全コマ方式（設定）');
-      prog.set(0, '動画を解析しています…');
-      const plan = await perf.time('analysis', () => analyzeVideo(video, crop, {
-        masks, start, end, step: Math.min(0.12, step), threshold: settings.threshold,
-        onProgress: (p) => prog.set(p * 0.4, `動画を解析しています… ${Math.round(p * 100)}%`),
-        isCancelled: () => prog.cancelled,
-      }));
-      Object.assign(importLog, { analysis: { lastT: plan.samples.length ? +plan.samples[plan.samples.length - 1].t.toFixed(2) : null, duration: +video.duration.toFixed(2), mode: plan.mode, samples: plan.samples.length, brokenFraction: +plan.brokenFraction.toFixed(3), segments: new Set(plan.samples.map((q) => q.seg)).size } });
-      if (!prog.cancelled && plan.samples.length >= 3 && plan.brokenFraction < 0.5) {
-        // マスクがあるときは、隠れた所が次のコマで見えるよう、コマの間隔をせまくする
-        keys = selectKeyframes(plan, { minOverlap: masks.length ? 0.6 : 0.4 });
-        importLog.keyframes = keys.length;
-        importLog.lastKeyT = +keys[keys.length - 1].t.toFixed(2);
-        console.log(`解析(${plan.mode}): ${plan.samples.length}コマ → キーフレーム ${keys.length} 途切れ${Math.round(plan.brokenFraction * 100)}% 区間${new Set(plan.samples.map((q) => q.seg)).size}`);
-        if (keys.length < 2) keys = null;
-      }
-    } catch (err) {
-      if (!resume) {
+    if (!resume) {   // 続きの取り込みでは、解析はやり直さない
+      try {
+        prog.set(0, '動画を解析しています…');
+        const plan = await perf.time('analysis', () => analyzeVideo(video, crop, {
+          masks, start, end, step: Math.min(0.12, step), threshold: settings.threshold,
+          onProgress: (p) => prog.set(p * 0.4, `動画を解析しています… ${Math.round(p * 100)}%`),
+          isCancelled: () => prog.cancelled,
+        }));
+        const segments = new Set(plan.samples.map((q) => q.seg)).size;
+        importLog.analysis = {
+          lastT: plan.samples.length ? +plan.samples[plan.samples.length - 1].t.toFixed(2) : null, duration: +video.duration.toFixed(2),
+          mode: plan.mode, samples: plan.samples.length, brokenFraction: +plan.brokenFraction.toFixed(3), segments,
+        };
+        if (!prog.cancelled && plan.samples.length >= 3 && plan.brokenFraction < 0.5) {
+          // マスクがあるときは、隠れた所が次のコマで見えるよう、コマの間隔をせまくする
+          keys = selectKeyframes(plan, { minOverlap: masks.length ? 0.6 : 0.4 });
+          importLog.keyframes = keys.length;
+          importLog.lastKeyT = +keys[keys.length - 1].t.toFixed(2);
+          console.log(`解析(${plan.mode}): ${plan.samples.length}コマ → キーフレーム ${keys.length} 途切れ${Math.round(plan.brokenFraction * 100)}% 区間${segments}`);
+          if (keys.length < 2) keys = null;
+        }
+      } catch (err) {
         console.warn('解析に失敗。全コマ方式に切り替えます', err);
-        fallbackWhy = settings.fullScan ? '' : '（解析に失敗したため全コマ方式）';
+        fallbackWhy = '（解析に失敗したため全コマ方式）';
         importLog.analysisError = String(err && err.message || err);
       }
     }
 
+    // 1コマの結果への対応（両方の方式で共通）。止めるときは stopped を入れて true を返す
+    const handle = async (r, t, limit, ignore) => {
+      const where = `動画の ${(t - start).toFixed(1)} 秒付近`;
+      if (r.state === 'transform') { stopped = { r, where }; return true; }
+      if (shouldStopLost(tracker, r, limit)) {
+        const tr = tracker.quickTransformCheck();
+        if (tr) { stopped = { r: tr, where }; return true; }
+        if (await resolveLost(where, batch, tracker) !== 'continue') { stopped = { conflict: true }; return true; }
+        tracker.lostRun = 0; tracker.lostIgnore = ignore;
+      }
+      if (r.state === 'conflict') {
+        if (await resolveConflict(r, where, batch) !== 'continue') { stopped = { conflict: true }; return true; }
+        tracker.ignoreConflicts = 4;
+      }
+      if (r.state === 'added' && !fitted) { view.fit(); fitted = true; }
+      liveRect = r.rect; liveLost = r.state === 'lost';
+      return false;
+    };
+    const stateMsg = (r) => (r.state === 'waiting' ? ' ・ スクロールの始まりを探しています…'
+      : liveLost ? ' ・ 位置を探しています（取り込み済みの場所が映るまで待機）' : '');
+
     if (keys) {
       // 途中経過を端末に残す：ブラウザが裏でページを止めても、戻ったときに続きから取り込める
-      if (resume) jobActive = true;
-      else jobActive = await jobs.start({ keys, crop, masks, start, end, batch, wasEmpty, name: file.name || '動画' }, file);
+      jobActive = !!resume || await jobs.start({ keys, crop, masks, start, end, batch, wasEmpty, name: file.name || '動画' }, file);
       // 2) 選んだコマだけを高解像度で取り込む（解析で分かった移動量を位置合わせのヒントに使う）
-      const reader = makeKeyReader(video, () => grabFrame(video, video.videoWidth, video.videoHeight, crop, masks), seek0);
+      const reader = makeKeyReader(video, () => grabFrame(video, video.videoWidth, video.videoHeight, crop, masks), seek);
       const i0 = resume ? Math.min(resume.next, keys.length - 1) : 0;
       if (resume) keys[i0] = { ...keys[i0], newSeg: true };   // 続きの最初は、取り込み済みの場所から探し直す
-      for (let i = i0; i < keys.length; i++) {
-        if (prog.cancelled) break;
+      for (let i = i0; i < keys.length && !prog.cancelled; i++) {
         const k = keys[i], pk = i > i0 ? keys[i - 1] : null;
         const frame = await perf.time('seek', () => reader.get(k.t));   // 再生しながら、そのコマが出た瞬間に取り込む
         const hint = pk && !k.newSeg ? { dx: k.x - pk.x, dy: k.y - pk.y } : undefined;
         const r = await tracker.process(frame, { hint, kpos: { x: k.x, y: k.y }, vt: k.t, newSeg: k.newSeg, key: true, final: i === keys.length - 1 });
-        if (r.state === 'transform') { stopped = { r, t: k.t }; break; }
-        if (shouldStopLost(tracker, r, LOST_LIMIT.key)) {
-          const tr = tracker.quickTransformCheck();
-          if (tr) { stopped = { r: tr, t: k.t }; break; }
-          const act = await resolveLost(`動画の ${(k.t - start).toFixed(1)} 秒付近`, batch, tracker);
-          if (act === 'continue') { tracker.lostRun = 0; tracker.lostIgnore = 6; } else { stopped = { conflict: true }; break; }
-        }
-        if (r.state === 'conflict') {
-          const act = await resolveConflict(r, `動画の ${(k.t - start).toFixed(1)} 秒付近`, batch);
-          if (act === 'continue') { tracker.ignoreConflicts = 4; } else { stopped = { conflict: true }; break; }
-        }
-        if (r.state === 'added' && !fitted) { view.fit(); fitted = true; }
-        liveRect = r.rect; liveLost = r.state === 'lost';
-        const msg = r.state === 'waiting' ? ' ・ スクロールの始まりを探しています…'
-          : liveLost ? ' ・ 位置を探しています（取り込み済みの場所が映るまで待機）' : '';
-        prog.set(0.4 + 0.6 * (i + 1) / keys.length,
-          `取り込み ${i + 1} / ${keys.length} コマ ・ 追加 ${tracker.stats.added}枚${msg}`);
-        if (jobActive) jobs.progress(Math.max(0, i - 1));   // 直前の1コマは、保存が間に合っていないかもしれないのでやり直す
+        if (await handle(r, k.t, LOST_LIMIT.key, 6)) break;
+        prog.set(0.4 + 0.6 * (i + 1) / keys.length, `取り込み ${i + 1} / ${keys.length} コマ ・ 追加 ${tracker.stats.added}枚${stateMsg(r)}`);
+        // タイルの保存が終わってから「ここまで済んだ」と記録する（記録だけ先に進むと、再開したときに抜けができる）
+        if (jobActive && !saving) saving = store.flush().then(() => jobs.progress(i)).catch((e) => console.warn(e)).finally(() => { saving = null; });
         await nextFrame();
       }
     } else {
-      // 解析できなかったときは、一定間隔で全コマを調べる（従来の方式）
+      // 解析できなかったときは、一定間隔で全コマを調べる
       const times = [];
       for (let t = start; t < end - step / 2; t += step) times.push(t);
       times.push(Math.max(start, end - 0.05));
-      for (let i = 0; i < times.length; i++) {
+      for (let i = 0; i < times.length && !prog.cancelled; i++) {
         const t = times[i];
-        if (prog.cancelled) break;
-        await seek(video, t);
-        const frame = grabFrame(video, video.videoWidth, video.videoHeight, crop, masks);
-        const r = await tracker.process(frame, { final: i === times.length - 1 });
-        if (r.state === 'transform') { stopped = { r, t }; break; }
-        if (shouldStopLost(tracker, r, LOST_LIMIT.all)) {
-          const tr = tracker.quickTransformCheck();
-          if (tr) { stopped = { r: tr, t }; break; }
-          const act = await resolveLost(`動画の ${(t - start).toFixed(1)} 秒付近`, batch, tracker);
-          if (act === 'continue') { tracker.lostRun = 0; tracker.lostIgnore = 12; } else { stopped = { conflict: true }; break; }
-        }
-        if (r.state === 'conflict') {
-          const act = await resolveConflict(r, `動画の ${(t - start).toFixed(1)} 秒付近`, batch);
-          if (act === 'continue') { tracker.ignoreConflicts = 4; } else { stopped = { conflict: true }; break; }
-        }
-        if (r.state === 'added' && !fitted) { view.fit(); fitted = true; }
-        liveRect = r.rect; liveLost = r.state === 'lost';
-        const msg = r.state === 'waiting' ? ' ・ スクロールの始まりを探しています…'
-          : liveLost ? ' ・ 位置を探しています（取り込み済みの場所が映るまで待機）' : '';
+        await perf.time('seek', () => seek(video, t));
+        const r = await tracker.process(grabFrame(video, video.videoWidth, video.videoHeight, crop, masks), { vt: t, final: i === times.length - 1 });
+        if (await handle(r, t, LOST_LIMIT.all, 12)) break;
         prog.set((t - start) / Math.max(0.01, end - start),
-          `${(t - start).toFixed(1)} / ${(end - start).toFixed(1)} 秒 ・ 取り込み ${tracker.stats.added}枚${msg}${fallbackWhy}`);
+          `${(t - start).toFixed(1)} / ${(end - start).toFixed(1)} 秒 ・ 取り込み ${tracker.stats.added}枚${stateMsg(r)}${fallbackWhy}`);
         await nextFrame();
       }
     }
     liveRect = null;
     // 全体の位置を最適化：測定済みの相対位置に一番よく合うよう、ずれの蓄積を全体に分散する
     const opt = optimizePositions(mosaic);
-    if (opt.applied) lastOpt = opt;
+    if (opt.applied) setLastOpt(opt);
     view.fit();
     const { added, lost } = tracker.stats;
     console.log('解析結果 取り込み統計', JSON.stringify(tracker.stats));
@@ -432,8 +434,7 @@ async function addVideo(file, resume = null) {
     if (stopped?.conflict) {
       if (!pendingExport) toast('取り込みを止めました。［↶ 戻す］でさらに取り消せます', 6000);
     } else if (stopped) {
-      pendingWarn = [stopped.r, `動画の ${(stopped.t - start).toFixed(1)} 秒付近`,
-        added ? `ここまでの${added}枚は取り込み済みです。` : ''];
+      pendingWarn = [stopped.r, stopped.where, added ? `ここまでの${added}枚は取り込み済みです。` : ''];
     } else if (!wasEmpty && added === 0) {
       toast('取り込み済みの場所が見つからず、追加できませんでした。撮影の最初に取り込み済みの場所を映してください', 7000);
     } else {
@@ -443,10 +444,13 @@ async function addVideo(file, resume = null) {
     }
   } catch (err) {
     console.error(err);
-    toast('エラー: ' + err.message, 5000);
+    importLog.error = String(err && err.message || err);   // 診断情報に残す
+    toast('エラー: ' + err.message, 7000);
   } finally {
-    prog.close();
+    await saving;
+    await store.flush().catch((e) => console.warn(e));   // 画像の保存が済んでから、途中経過を消す
     jobs.clear();
+    prog.close();
     notifyDone('動画の取り込みが終わりました');
     if (pendingWarn) { showTransformWarning(...pendingWarn); pendingWarn = null; }
     video.removeAttribute('src');
@@ -499,13 +503,16 @@ function openCapture(fill = false) {
   $('#capLive').hidden = !canLive;
   $('#dlgCapture').showModal();
 }
+async function clearAll() {
+  view.selected = null;
+  mosaic.clear();
+  await store.clear();
+  view.fit();
+}
 $('#btnFill').onclick = () => openCapture(true);
 $('#capNew').onclick = async () => {
   if (!confirm('今の画像（' + mosaic.tiles.length + '枚）を消して、新しい画像を作ります。\n残したい場合は先に［画像を保存］してください。よろしいですか？')) return;
-  mosaic.clear();
-  await store.clear();
-  view.selected = null;
-  view.fit();
+  await clearAll();
   $('#dlgCapture').close();
   openCapture(false);
 };
@@ -742,15 +749,17 @@ $('#btnAuto').onclick = async () => {
   try { toast((await stitcher.autoPlace(t)) ? '合う場所に移動しました' : '合う場所が見つかりませんでした'); }
   finally { setBusy(false); }
 };
-let lastOpt = null;
+function setLastOpt(r) {
+  lastOpt = r;
+  $('#btnOptimize').textContent = r ? '最適化を取り消す' : '全体を最適化';
+}
 $('#btnOptimize').onclick = () => {
   if (busy) return;
-  if (lastOpt?.undo && $('#btnOptimize').dataset.undo) { lastOpt.undo(); lastOpt = null; delete $('#btnOptimize').dataset.undo; $('#btnOptimize').textContent = '全体を最適化'; return toast('最適化を取り消しました'); }
+  if (lastOpt) { lastOpt.undo(); return toast('最適化を取り消しました'); }   // undo() が並びの変更を知らせるので、ボタンも元に戻る
   const r = optimizePositions(mosaic, { minGain: 0.05 });
   if (!r.n) return toast('最適化に使える位置の測定がありません（この機能の導入前に取り込んだ画像など）', 6000);
   if (!r.applied) return toast(`これ以上よくなりません（測定${r.n}件・食い違い平均 ${r.before.rms.toFixed(1)}px）`, 5000);
-  lastOpt = r;
-  $('#btnOptimize').dataset.undo = '1'; $('#btnOptimize').textContent = '最適化を取り消す';
+  setLastOpt(r);
   toast(`${r.moved}枚の位置を直しました（食い違い ${r.before.rms.toFixed(1)}px → ${r.after.rms.toFixed(1)}px）`, 6000);
 };
 $('#btnFront').onclick = () => { if (view.selected) mosaic.bringToFront(view.selected); };
@@ -790,9 +799,7 @@ $('#undo1').onclick = () => { const n = mosaic.removeLast(1); undoDone(`${n}枚�
 $('#undo5').onclick = () => { const n = mosaic.removeLast(5); undoDone(`${n}枚を取り消しました`); };
 $('#undoBatch').onclick = () => {
   const last = mosaic.tiles.reduce((x, y) => (y.id > x.id ? y : x));
-  const list = mosaic.batchTiles(last.batch);
-  for (const t of list) mosaic.remove(t);
-  undoDone(`直近の取り込み（${list.length}枚）を取り消しました`);
+  undoDone(`直近の取り込み（${mosaic.removeAll(mosaic.batchTiles(last.batch))}枚）を取り消しました`);
 };
 $('#btnHelp').onclick = () => $('#dlgHelp').showModal();
 document.querySelectorAll('dialog [data-close]').forEach((b) => { b.onclick = () => b.closest('dialog').close(); });
@@ -805,7 +812,7 @@ function bindRange(id, out, key, fmt) {
   el.oninput = () => { settings[key] = parseFloat(el.value); o.textContent = fmt(settings[key]); saveSettings(); };
 }
 $('#setBgColor').value = settings.bgColor;
-$('#setBgColor').onchange = () => { settings.bgColor = $('#setBgColor').value; saveSettings(); view.redraw(); };
+$('#setBgColor').onchange = () => { settings.bgColor = $('#setBgColor').value; saveSettings(); view.draw(); };
 bindRange('#setThr', '#outThr', 'threshold', (v) => v.toFixed(2));
 bindRange('#setStep', '#outStep', 'videoStep', (v) => v.toFixed(2) + ' 秒');
 bindRange('#setAdd', '#outAdd', 'addUncovered', (v) => Math.round(v * 100) + '%');
@@ -813,10 +820,7 @@ $('#btnSettings').onclick = () => $('#dlgSettings').showModal();
 $('#btnPickVideo').onclick = () => { $('#dlgSettings').close(); $('#fileVideo').click(); };
 $('#btnClear').onclick = async () => {
   if (!confirm('すべての画像を消去しますか？')) return;
-  mosaic.clear();
-  await store.clear();
-  view.selected = null;
-  view.fit();
+  await clearAll();
   $('#dlgSettings').close();
 };
 $('#btnCropEdit').onclick = async () => {
@@ -840,11 +844,7 @@ $('#btnCropEdit').onclick = async () => {
 };
 
 // ---------- 書き出し ----------
-function exportLimits() {
-  const maxSide = isIOS ? 16384 : (isMobile ? 16384 : 32767);
-  const maxArea = isIOS ? 16777216 : (isMobile ? 100e6 : 250e6);
-  return { maxSide, maxArea };
-}
+const EXPORT_LIMITS = { maxSide: isMobile ? 16384 : 32767, maxArea: isIOS ? 16777216 : isMobile ? 100e6 : 250e6 };
 const trim = new TrimEditor($('#trimCanvas'), mosaic, drawOverview);
 const exp = { shape: 'rect', fit: 'outer' };
 const FIT_HINT = {
@@ -875,7 +875,7 @@ trim.onChange = () => updateScaleOptions();
 const isTiledExport = () => $('#expType').value === 'tiles';
 // 1枚の画像として作れる最大の倍率（端末のキャンバス上限）。分割保存なら制限なし
 function singleMaxScale(r) {
-  const { maxSide, maxArea } = exportLimits();
+  const { maxSide, maxArea } = EXPORT_LIMITS;
   return Math.min(1, maxSide / r.w, maxSide / r.h, Math.sqrt(maxArea / (r.w * r.h)));
 }
 function updateScaleOptions() {
@@ -911,7 +911,7 @@ document.querySelectorAll('#segFit button').forEach((b) => {
   b.onclick = () => { exp.fit = b.dataset.v; segSet('segFit', exp.fit); updateTrim(); };
 });
 
-let lastUrl = null, lastFile = null;
+let lastUrl = null, lastFile = null, lastMeta = null;
 $('#btnExport').onclick = () => {
   const bb = mosaic.bbox();
   if (!bb) return toast('まだ画像がありません');
@@ -919,6 +919,7 @@ $('#btnExport').onclick = () => {
   $('#expResult').hidden = true;
   $('#expGo').disabled = false;
   $('#dlgExport').showModal();
+  prepareDrive().catch(() => {});
   updateTrim();
   // 元の大きさでは1枚にできない大きさなら、分割保存を初期選択にする
   if (trim.rect && singleMaxScale(trim.rect) < 1 && !isTiledExport()) { $('#expType').value = 'tiles'; updateScaleOptions(); }
@@ -937,10 +938,10 @@ $('#expGo').onclick = async () => {
   $('#expResult').hidden = false;
   $('#expDownload').hidden = true;
   $('#expShare').hidden = true;
+  $('#expDrive').hidden = true;
   $('#expLib').hidden = true;
   try {
     const d = new Date();
-    const p2 = (n) => String(n).padStart(2, '0');
     const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}`;
     let blob;
     if (tiled) {
@@ -961,7 +962,9 @@ $('#expGo').onclick = async () => {
     const name = `LargePic-${stamp}${tiled ? '-tiles' : ''}.${ext}`;
     lastFile = new File([blob], name, { type });
     const r0 = trim.rect;
-    saveToLibrary(lastFile, tiled ? 'tiles' : 'image', Math.round(r0.w * scale), Math.round(r0.h * scale));
+    lastMeta = { name, kind: tiled ? 'tiles' : 'image', width: Math.round(r0.w * scale), height: Math.round(r0.h * scale) };
+    saveToLibrary(lastFile, lastMeta);
+    $('#expDrive').hidden = !driveEnabled();
     const a = $('#expDownload');
     a.href = lastUrl;
     a.download = name;
@@ -980,6 +983,29 @@ $('#expShare').onclick = async () => {
   if (!lastFile) return;
   try { await navigator.share({ files: [lastFile] }); } catch { /* キャンセル */ }
 };
+
+// ---------- Googleドライブ（利用者自身のドライブ。このアプリのサーバーは通らない）----------
+async function sendToDrive(btn, getBlob, meta) {
+  if (btn.disabled) return;
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '準備中…';
+  keepAwake(true);
+  try {
+    const blob = await getBlob();
+    if (!blob) throw new Error('ファイルが見つかりません');
+    await uploadToDrive(blob, meta, (p) => { btn.textContent = `送信中… ${Math.round(p * 100)}%`; });
+    toast('Googleドライブの「LargePic」フォルダに保存しました', 5000);
+  } catch (err) {
+    console.error(err);
+    toast(err.message, 6000);
+  } finally {
+    keepAwake(false);
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+$('#expDrive').onclick = (e) => { if (lastFile) sendToDrive(e.currentTarget, async () => lastFile, lastMeta); };
 
 // ---------- ビューア（保存した大きな画像を地図のように見る）----------
 const viewer = new ImageViewer($('#viewerCanvas'), (st) => {
@@ -1009,9 +1035,9 @@ function closeViewer() {
   $('#viewer').hidden = true;
 }
 // 書き出した画像を、この端末のライブラリにも入れる（［閲覧］の一覧で優先して開ける）
-async function saveToLibrary(file, kind, width, height) {
+async function saveToLibrary(file, meta) {
   try {
-    await library.add({ name: file.name, blob: file, kind, width, height });
+    await library.add({ ...meta, blob: file });
     $('#expLib').hidden = false;
   } catch (e) {
     console.warn('ライブラリに保存できませんでした', e);
@@ -1023,13 +1049,27 @@ async function saveToLibrary(file, kind, width, height) {
 let viewerFromGallery = false;
 const fmtSize = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB');
 const thumbUrls = [];
-async function openGallery() {
+let galleryDrive = false;   // 一覧に Googleドライブの中身を出しているか
+const p2 = (n) => String(n).padStart(2, '0');
+async function openGallery(fromDrive = false) {
   $('#gallery').hidden = false;
+  $('#galleryDrive').hidden = !driveEnabled();
+  prepareDrive().catch(() => {});
   const listEl = $('#galleryList');
+  let items = [];
+  try {
+    if (fromDrive) toast('Googleドライブを読み込んでいます…', 10000);
+    items = await (fromDrive ? listDrive() : library.list());
+    if (fromDrive) $('#toast').hidden = true;
+  } catch (e) {
+    console.warn(e);
+    if (fromDrive) return toast(e.message, 6000);   // 今の一覧のまま
+  }
+  galleryDrive = fromDrive;
+  $('#galleryTitle').textContent = fromDrive ? 'Googleドライブの画像' : '保存した画像';
+  $('#galleryDrive').textContent = fromDrive ? 'この端末' : 'ドライブ';
   thumbUrls.splice(0).forEach((u) => URL.revokeObjectURL(u));
   listEl.innerHTML = '';
-  let items = [];
-  try { items = await library.list(); } catch (e) { console.warn(e); }
   $('#galleryEmpty').hidden = items.length > 0;
   for (const it of items) {
     const card = document.createElement('div');
@@ -1037,11 +1077,32 @@ async function openGallery() {
     const url = it.thumb ? URL.createObjectURL(it.thumb) : '';
     if (url) thumbUrls.push(url);
     const d = new Date(it.createdAt);
-    const p2 = (n) => String(n).padStart(2, '0');
     card.innerHTML = `<button class="gthumb" aria-label="開く" style="${url ? `background-image:url(${url})` : ''}"></button>
-      <div class="ginfo"><b></b>${it.kind === 'tiles' ? '<span class="gbadge">分割</span>' : ''}${it.width.toLocaleString()}×${it.height.toLocaleString()}px<br>${fmtSize(it.size)} ・ ${d.getMonth() + 1}/${d.getDate()} ${p2(d.getHours())}:${p2(d.getMinutes())}</div>
-      <div class="gbtns"><button data-act="dl">保存</button><button data-act="del" class="danger">削除</button></div>`;
+      <div class="ginfo"><b></b>${it.kind === 'tiles' ? '<span class="gbadge">分割</span>' : ''}${it.width ? `${it.width.toLocaleString()}×${it.height.toLocaleString()}px<br>` : ''}${fmtSize(it.size)} ・ ${d.getMonth() + 1}/${d.getDate()} ${p2(d.getHours())}:${p2(d.getMinutes())}</div>
+      <div class="gbtns"></div>`;
     card.querySelector('b').textContent = it.name;
+    listEl.appendChild(card);
+    const btns = card.querySelector('.gbtns');
+    if (fromDrive) {
+      // 端末に取り込んでから見る（次からは通信なしで開ける）
+      btns.innerHTML = '<button data-act="get">端末に取り込む</button>';
+      const get = btns.firstChild;
+      const run = async () => {
+        if (get.disabled) return;
+        get.disabled = true; get.textContent = '取り込み中…';
+        try {
+          const blob = await downloadFromDrive(it);
+          await library.add({ name: it.name, blob, kind: it.kind, width: it.width, height: it.height });
+          toast('この端末の一覧に入れました');
+          if (!$('#gallery').hidden) openGallery();
+        } catch (e) { console.warn(e); toast(e.message, 6000); get.disabled = false; get.textContent = '端末に取り込む'; }
+      };
+      get.onclick = run;
+      card.querySelector('.gthumb').onclick = run;
+      continue;
+    }
+    btns.innerHTML = `<button data-act="dl">保存</button>${driveEnabled() ? '<button data-act="drive">ドライブへ</button>' : ''}<button data-act="del" class="danger">削除</button>`;
+    if (driveEnabled()) btns.querySelector('[data-act=drive]').onclick = (e) => sendToDrive(e.currentTarget, () => library.blob(it.id), it);
     card.querySelector('.gthumb').onclick = async () => {
       const blob = await library.blob(it.id);
       if (!blob) return toast('ファイルが見つかりません', 3000);
@@ -1061,7 +1122,6 @@ async function openGallery() {
       await library.remove(it.id);
       openGallery();
     };
-    listEl.appendChild(card);
   }
   const u = await library.usage();
   $('#galleryUsage').textContent = u ? `この端末の保存領域：${fmtSize(u.used)} 使用中（上限の目安 ${fmtSize(u.quota)}）` : '';
@@ -1071,6 +1131,7 @@ function closeGallery() {
   thumbUrls.splice(0).forEach((u) => URL.revokeObjectURL(u));
 }
 $('#btnViewer').onclick = () => openGallery();
+$('#galleryDrive').onclick = () => openGallery(!galleryDrive);
 $('#galleryClose').onclick = closeGallery;
 $('#galleryOpenFile').onclick = () => $('#fileView').click();
 $('#fileView').onchange = (e) => {
@@ -1117,7 +1178,7 @@ function diagnostics() {
   return {
     app: 'LargePic', version: APP_VERSION, time: new Date().toISOString(),
     ua: navigator.userAgent, dpr: window.devicePixelRatio,
-    settings: { threshold: settings.threshold, videoStep: settings.videoStep, addUncovered: settings.addUncovered, conflictBelow: settings.conflictBelow, fullScan: !!settings.fullScan, crop: settings.crops.video },
+    settings: { threshold: settings.threshold, videoStep: settings.videoStep, addUncovered: settings.addUncovered, conflictBelow: settings.conflictBelow, crop: settings.crops.video },
     lastImport: importLog,
     mosaic: {
       tiles: mosaic.tiles.length, coverage: +mosaic.coverage().toFixed(3), bbox: mosaic.bbox(),
@@ -1182,7 +1243,7 @@ async function boot() {
       dlg.oncancel = (e) => e.preventDefault();
       dlg.showModal();
     });
-    if (go) addVideo(job.blob, { ...m, next: m.next });
+    if (go) addVideo(job.blob, m);
     else await jobs.clear();
   } else if (job) {
     await jobs.clear();
