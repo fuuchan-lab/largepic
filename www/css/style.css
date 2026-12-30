@@ -165,3 +165,7 @@ label.check input { margin-top: 3px; }
 .maskbox .row { margin-top: 8px; align-items: center; }
 .maskbox .seg { flex: none; width: 150px; }
 .maskbox small { display: block; margin-top: 6px; line-height: 1.5; }
+
+/* 版番号とクレジット（appver.js）。下の安全な余白は、ツールバーの下のこの行で取る */
+.appver { background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
+.tools { padding-bottom: 2px; }

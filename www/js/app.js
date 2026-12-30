@@ -19,7 +19,7 @@ import { isNative, nativePlatform, webPlatform, ScreenRecorder, nativeFileToBlob
 
 const $ = (s) => document.querySelector(s);
 const APP = 'largepic';
-const APP_VERSION = '2026-12-30.1';  // 画面で確認できる版番号（設定の下）
+const APP_VERSION = '2026-12-31.1';  // 画面で確認できる版番号（設定の下）
 
 // ---------- 設定 ----------
 const DEFAULTS = {
@@ -54,6 +54,8 @@ const store = new ProjectStore(mosaic);
 const mini = $('#mini');
 let lastOpt = null;   // 直前の「全体を最適化」（取り消し用）
 let busy = false;
+// 取り込みや処理の途中は、新しい版への切り替えを待つ（appver.js）
+window.appBusy = () => busy || !document.querySelector('#recbar').hidden || !document.querySelector('#livebar').hidden;
 let imageCropConfirmed = false;
 
 const canLive = !!navigator.mediaDevices?.getDisplayMedia && !isMobile && !isNative;
