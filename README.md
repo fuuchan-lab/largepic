@@ -60,7 +60,7 @@ www/                 Web アプリ本体（ビルド不要の静的ファイル�
   js/idb.js            IndexedDB の共通部分（切れた接続のつなぎ直し）
   js/drive.js          Googleドライブへの保存・取り込み（設定は js/config.js）
   js/native.js         ネイティブ（Capacitor）橋渡し
-android/             Android（ScreenRecorder プラグイン：MediaProjection + 前面サービス）
+android/             Android（画面の録画、保存・共有、最新版の読み込み）
 ios/                 iOS（ScreenRecorder プラグイン + ReplayKit 拡張の手順は下記）
 resources/           アイコン元画像・生成スクリプト・ストア用画像
 test/                単体テスト・ブラウザ通し試験
@@ -78,7 +78,7 @@ npm run icons        # resources/icon-source.jpg から全アイコン・スプ�
 
 ## Android（Play ストア）
 
-必要：Android Studio（または Android SDK + JDK 17+）
+必要：Android Studio（または Android SDK + JDK 21）
 
 ```sh
 npm install
@@ -87,9 +87,8 @@ npx cap open android          # Android Studio で開く → ▶ で実機実行
 ```
 
 - 録画：［● 録画を開始］→ 許可ダイアログ → ホームに戻って地図で撮影 → 通知の［停止して取り込む］（またはアプリに戻って停止）
-- **公開**：Android Studio の *Build > Generate Signed App Bundle* で `.aab` を作成し Play Console へ。`applicationId` は `com.fuuchanlab.largepic`（`capacitor.config.json` と `android/app/build.gradle`。変更するなら両方＋`MainActivity` のパッケージ）。
-- ストア素材：`resources/store/play-icon-512.png`（アイコン）、`feature-graphic-1024x500.png`（フィーチャー画像）
-- 権限の申告：Play Console の「フォアグラウンド サービス（mediaProjection）」宣言で、用途＝「ユーザーが開始した画面収録を地図画像の作成に使う」と記載。
+- **いつも最新**：開くたびに公開中のサイトの最新版を読み込み、圏外ではアプリに入っている `www/` を開く（同じ origin なので作業は続く）。仕組み・署名鍵・`.aab` の作り方・公開の手順は [`android/README.md`](android/README.md)
+- ストア素材：`android/store/`（掲載文、スクリーンショット、データ セーフティとフォアグラウンド サービスの申告文案）、`resources/store/play-icon-512.png`（アイコン）、`feature-graphic-1024x500.png`（フィーチャー画像）
 
 ## iOS（App Store）
 
