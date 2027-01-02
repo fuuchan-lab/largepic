@@ -167,5 +167,6 @@ label.check input { margin-top: 3px; }
 .maskbox small { display: block; margin-top: 6px; line-height: 1.5; }
 
 /* 版番号とクレジット（appver.js）。下の安全な余白は、ツールバーの下のこの行で取る */
-.appver { background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
+.appver { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; column-gap: 12px; background: var(--panel); padding-bottom: env(safe-area-inset-bottom); }
+.appver a { font: 10px/1.6 system-ui, sans-serif; color: var(--muted); padding: 0 4px; }
 .tools { padding-bottom: 2px; }
