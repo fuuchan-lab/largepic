@@ -3,9 +3,14 @@
   "appName": "LargePic",
   "webDir": "www",
   "android": {
-    "allowMixedContent": false
+    "allowMixedContent": false,
+    "adjustMarginsForEdgeToEdge": "auto"
   },
   "ios": {
     "contentInset": "never"
+  },
+  "server": {
+    "hostname": "largepic.doitmyself.net",
+    "androidScheme": "https"
   }
 }

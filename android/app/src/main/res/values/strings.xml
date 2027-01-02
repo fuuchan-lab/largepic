@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">LargePic</string>
     <string name="title_activity_main">LargePic</string>
-    <string name="package_name">com.fuuchanlab.largepic</string>
-    <string name="custom_url_scheme">com.fuuchanlab.largepic</string>
+    <string name="package_name" translatable="false">com.fuuchanlab.largepic</string>
+    <string name="custom_url_scheme" translatable="false">com.fuuchanlab.largepic</string>
+    <string name="saved">Saved to Downloads/LargePic</string>
 </resources>
