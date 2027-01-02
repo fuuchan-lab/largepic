@@ -2,27 +2,10 @@
 // 保存（書き出し）するたびに自動で入り、［🔍 閲覧］で一覧から優先して開ける。
 // 本体（重いデータ）とメタ情報（サムネイル付き）を別に保存するので、一覧は軽く開ける。
 import { newCanvas, canvasToBlob, decodeBitmap } from './imageutil.js';
+import { database } from './idb.js';
 import { ZipReader, isZip, TILE_FORMAT } from './tiles.js';
 
-const DB = 'largepic-library';
-let dbp = null;
-
-function open() {
-  if (dbp) return dbp;
-  dbp = new Promise((res, rej) => {
-    const r = indexedDB.open(DB, 1);
-    r.onupgradeneeded = () => {
-      const db = r.result;
-      db.createObjectStore('meta', { keyPath: 'id' });
-      db.createObjectStore('files');
-    };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-  return dbp;
-}
-const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-const done = (t) => new Promise((res, rej) => { t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error); });
+const run = database('largepic-library', (db) => { db.createObjectStore('meta', { keyPath: 'id' }); db.createObjectStore('files'); });
 
 // 一覧用の小さなサムネイル（JPEG）。分割保存は、いちばん粗いレベルのタイルを使う
 export async function makeLibraryThumb(blob, maxDim = 320) {
@@ -66,35 +49,23 @@ async function shrink(src, sx, sy, sw, sh, maxDim, bg) {
 
 export const library = {
   async add({ name, blob, kind, width, height }) {
-    const db = await open();
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const thumb = await makeLibraryThumb(blob);
     const meta = { id, name, kind, width, height, size: blob.size, type: blob.type, createdAt: Date.now(), thumb };
-    const t = db.transaction(['meta', 'files'], 'readwrite');
-    t.objectStore('files').put(blob, id);
-    t.objectStore('meta').put(meta);
-    await done(t);
+    await run(['meta', 'files'], 'readwrite', (t) => { t.objectStore('files').put(blob, id); t.objectStore('meta').put(meta); });
     try { await navigator.storage?.persist?.(); } catch { /* 対応していない端末もある */ }
     return meta;
   },
 
   async list() {
-    const db = await open();
-    const all = await req(db.transaction('meta').objectStore('meta').getAll());
+    const all = await run('meta', 'readonly', (t) => t.objectStore('meta').getAll());
     return all.sort((a, b) => b.createdAt - a.createdAt);
   },
 
-  async blob(id) {
-    const db = await open();
-    return req(db.transaction('files').objectStore('files').get(id));
-  },
+  blob(id) { return run('files', 'readonly', (t) => t.objectStore('files').get(id)); },
 
   async remove(id) {
-    const db = await open();
-    const t = db.transaction(['meta', 'files'], 'readwrite');
-    t.objectStore('meta').delete(id);
-    t.objectStore('files').delete(id);
-    await done(t);
+    await run(['meta', 'files'], 'readwrite', (t) => { t.objectStore('meta').delete(id); t.objectStore('files').delete(id); });
   },
 
   async usage() {

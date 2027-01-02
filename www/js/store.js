@@ -3,36 +3,9 @@
 import { decodeCrop, decodeBitmap, grayPadded, makeThumb, isBlank, newCanvas, canvasToBlob } from './imageutil.js';
 import { makeFeatures, scalesFor, setValid } from './register.js';
 import { flattenGray } from './mask.js';
+import { database } from './idb.js';
 
-const DB = 'largepic';
-let dbp = null;
-
-function open() {
-  if (dbp) return dbp;
-  dbp = new Promise((res, rej) => {
-    const r = indexedDB.open(DB, 1);
-    r.onupgradeneeded = () => {
-      const db = r.result;
-      db.createObjectStore('meta');
-      db.createObjectStore('blobs');
-    };
-    r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
-  });
-  return dbp;
-}
-
-function tx(db, stores, mode, fn) {
-  return new Promise((res, rej) => {
-    const t = db.transaction(stores, mode);
-    const out = fn(t);
-    t.oncomplete = () => res(out);
-    t.onerror = () => rej(t.error);
-    t.onabort = () => rej(t.error);
-  });
-}
-
-const req = (r) => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const run = database('largepic', (db) => { db.createObjectStore('meta'); db.createObjectStore('blobs'); });
 
 export class ProjectStore {
   constructor(mosaic) {
@@ -41,10 +14,14 @@ export class ProjectStore {
     this.timer = 0;
     this.enabled = typeof indexedDB !== 'undefined';
     this.saving = Promise.resolve();
+    this.dirty = false;     // まだ保存していない変更がある
+    this.failed = false;    // 直前の保存に失敗した
+    this.onError = null;    // 保存できなくなったとき（続けて失敗しても1回だけ）呼ぶ
   }
 
   // 変更のたびに呼ぶ（まとめて保存）。取り込み中のように変更が続いても、必ず一定時間ごとに保存する
   schedule() {
+    this.dirty = true;
     if (!this.enabled || this.timer) return;
     this.timer = setTimeout(() => { this.flush().catch((e) => console.warn('save failed', e)); }, 600);
   }
@@ -59,11 +36,25 @@ export class ProjectStore {
   async flush() {
     clearTimeout(this.timer);
     this.timer = 0;
-    if (this.enabled) await this._queue(() => this._save());
+    if (!this.enabled) return;
+    await this._queue(async () => {
+      // 変更がなければ書かない。「続きから始めますか」の画面や読み込みの途中で裏に回ったときに、
+      // まだ空の状態を書き込んで、前回の作業を消してしまわないためでもある
+      if (!this.dirty) return;
+      this.dirty = false;
+      try {
+        await this._save();
+        this.failed = false;
+      } catch (e) {
+        this.dirty = true;
+        if (!this.failed) this.onError?.(e);
+        this.failed = true;
+        throw e;
+      }
+    });
   }
 
   async _save() {
-    const db = await open();
     const tiles = this.mosaic.tiles;
     const ids = new Set(tiles.map((t) => t.id));
     const meta = {
@@ -83,7 +74,7 @@ export class ProjectStore {
         c.width = c.height = 0;
       } catch { /* プレビューなしでも保存は続ける */ }
     }
-    await tx(db, ['meta', 'blobs'], 'readwrite', (t) => {
+    await run(['meta', 'blobs'], 'readwrite', (t) => {
       const b = t.objectStore('blobs');
       for (const tile of add) b.put(tile.src, tile.id);
       for (const [id, blob] of previews) b.put(blob, 'p' + id);
@@ -97,8 +88,7 @@ export class ProjectStore {
   async hasProject() {
     if (!this.enabled) return false;
     try {
-      const db = await open();
-      const m = await req(db.transaction('meta').objectStore('meta').get('project'));
+      const m = await run('meta', 'readonly', (t) => t.objectStore('meta').get('project'));
       return !!(m && m.tiles && m.tiles.length);
     } catch {
       return false;
@@ -106,18 +96,19 @@ export class ProjectStore {
   }
 
   async load(stitcher, onProgress) {
-    const db = await open();
-    const t = db.transaction(['meta', 'blobs']);
-    const meta = await req(t.objectStore('meta').get('project'));
+    const meta = await run('meta', 'readonly', (t) => t.objectStore('meta').get('project'));
     if (!meta || !meta.tiles?.length) return 0;
     const first = meta.tiles[0];
     stitcher.scales = scalesFor(first.w, first.h);
+    // 番号は先に決めておく（途中で読めなくなっても、保存済みの画像と同じ番号を使わないように）
+    this.mosaic.batchSeq = Math.max(0, ...meta.tiles.map((x) => x.batch || 0));
+    this.mosaic.nextId = Math.max(meta.nextId || 1, ...meta.tiles.map((x) => x.id + 1));
     let n = 0;
+    const blob = (key) => run('blobs', 'readonly', (t) => t.objectStore('blobs').get(key));
     for (const m of meta.tiles) {
-      const os = db.transaction('blobs').objectStore('blobs');
-      const src = await req(os.get(m.id));
+      const src = await blob(m.id);
       if (!src) continue;
-      const preview = await req(os.get('p' + m.id));
+      const preview = await blob('p' + m.id);
       let bad = false;
       let bmp = null;
       const iw = m.iw ?? m.w, ih = m.ih ?? m.h;   // フレームの一部だけを保存したタイルは、その大きさ
@@ -148,9 +139,10 @@ export class ProjectStore {
       if (bad) this.mosaic.warn?.('一部の画像を高解像度で読み込めませんでした');
       onProgress?.(++n / meta.tiles.length);
     }
-    this.mosaic.batchSeq = Math.max(0, ...this.mosaic.tiles.map((x) => x.batch || 0));
-    this.mosaic.nextId = Math.max(meta.nextId || 1, ...this.mosaic.tiles.map((x) => x.id + 1));
     this.mosaic.changed();
+    clearTimeout(this.timer);   // 読み込んだだけなので、書き直さない
+    this.timer = 0;
+    this.dirty = false;
     return n;
   }
 
@@ -158,9 +150,9 @@ export class ProjectStore {
     if (!this.enabled) return;
     clearTimeout(this.timer);
     this.timer = 0;
+    this.dirty = false;
     await this._queue(async () => {
-      const db = await open();
-      await tx(db, ['meta', 'blobs'], 'readwrite', (t) => {
+      await run(['meta', 'blobs'], 'readwrite', (t) => {
         t.objectStore('meta').clear();
         t.objectStore('blobs').clear();
       });

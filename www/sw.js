@@ -1,9 +1,9 @@
 // オフラインでも開けるようにアプリ本体をキャッシュ（ネット優先）
 // ファイルを追加・削除したら FILES も直すこと（test/sw.test.mjs が漏れを調べる）
-const CACHE = 'largepic-v4';
+const CACHE = 'largepic-v5';
 const FILES = ['./', 'index.html', 'css/style.css', 'manifest.webmanifest', 'appver.js',
   'icons/icon-192.png', 'icons/icon-32.png', 'icons/icon-180.png',
-  ...['analyze', 'app', 'awake', 'config', 'cropdialog', 'drive', 'imageutil', 'jobs', 'library', 'mask', 'mosaic', 'native', 'optimize',
+  ...['analyze', 'app', 'awake', 'config', 'cropdialog', 'drive', 'idb', 'imageutil', 'jobs', 'library', 'mask', 'mosaic', 'native', 'optimize',
     'perf', 'register', 'stitcher', 'store', 'tiles', 'trim', 'view', 'viewer-sources', 'viewer'].map((n) => `js/${n}.js`)];
 
 self.addEventListener('install', (e) => {
