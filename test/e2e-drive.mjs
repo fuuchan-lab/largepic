@@ -14,7 +14,7 @@ const b = await chromium.launch();
 const ctx = await b.newContext({ viewport: { width: 420, height: 860 } });
 
 // ---- Google の模擬 ----
-const files = []; let folder = null, up = null, drops = 1, auths = 0;
+const files = []; let folder = null, up = null, drops = 1, auths = 0, err500 = 1;
 const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*', 'access-control-expose-headers': 'Location, Range' };
 await ctx.route('https://accounts.google.com/gsi/client', (r) => r.fulfill({ contentType: 'text/javascript', body: `window.google={accounts:{oauth2:{initTokenClient:(o)=>({requestAccessToken(){ setTimeout(()=>o.callback({access_token:'T',expires_in:3600,scope:o.scope}),10); }})}}};` }));
 await ctx.route('https://www.googleapis.com/**', async (route) => {
@@ -30,6 +30,7 @@ await ctx.route('https://www.googleapis.com/**', async (route) => {
     const [, s, e] = /bytes (\d+)-(\d+)\//.exec(c).map(Number);
     if (s === up.got && s > 0 && drops-- > 0) return route.abort('connectionreset');   // 途中で1回、通信を切る
     if (s !== up.got) return send(400, {});
+    if (err500-- > 0) return send(503, {});   // Google 側の一時的な失敗
     up.parts.push(q.postDataBuffer()); up.got = e + 1;
     if (up.got < up.size) return send(308, null, { Range: `bytes=0-${e}` });
     files.push({ id: 'f' + files.length, name: up.meta.name, size: String(up.size), mimeType: up.type, createdTime: new Date().toISOString(), appProperties: up.meta.appProperties, parents: up.meta.parents, data: Buffer.concat(up.parts) });
@@ -38,7 +39,9 @@ await ctx.route('https://www.googleapis.com/**', async (route) => {
   if (m === 'POST') { folder = q.postDataJSON(); return send(200, { id: 'FOLDER' }); }
   if (u.searchParams.get('alt') === 'media') { const f = files.find((x) => u.pathname.endsWith(x.id)); return route.fulfill({ status: 200, headers: cors, contentType: f.mimeType, body: f.data }); }
   if ((u.searchParams.get('q') || '').startsWith('name=')) return send(200, { files: folder ? [{ id: 'FOLDER' }] : [] });
-  return send(200, { files: files.map(({ data, ...f }) => f) });
+  const list = files.map(({ data, ...f }) => f);
+  if (u.searchParams.get('pageSize') && !u.searchParams.get('pageToken')) return send(200, { files: [], nextPageToken: 'p2' });   // 一覧が2回に分かれて届く
+  return send(200, { files: list });
 });
 
 const page = await ctx.newPage();
@@ -110,6 +113,10 @@ const same = await page.evaluate(async () => { const a = await fetch(document.qu
 const { createHash } = await import('node:crypto');
 check(files.length === 1 && up.parts.length >= 2 && createHash('sha256').update(files[0].data).digest('hex') === same, `分割して送り、途中で切れても続きから送って同じ中身になる (${up?.parts.length}回, ${(up.size / 1e6).toFixed(1)}MB)`);
 check(folder?.name === 'LargePic' && files[0].parents[0] === 'FOLDER', '「LargePic」フォルダに入る');
+await page.evaluate(() => { document.querySelector('#toast').textContent = ''; });
+await page.click('#expDrive');
+await page.waitForFunction(() => document.querySelector('#toast').textContent.includes('保存しました'), null, { timeout: 30000 });
+check(files.length === 1, '同じ画像をもう一度送っても、ドライブに2つ作らない');
 await page.click('#dlgExport [data-close]');
 await page.evaluate(async () => { const { library } = await import('./js/library.js'); for (const i of await library.list()) await library.remove(i.id); });
 await page.click('#btnViewer');
