@@ -12,7 +12,7 @@ import { perf } from './perf.js';
 import { normalizeMasks } from './mask.js';
 import { optimizePositions, dropLinks, linkResidual } from './optimize.js';
 import { editCrop, PRESETS } from './cropdialog.js';
-import { grabFrame, decodeBitmap, isIOS, isMobile, nextFrame } from './imageutil.js';
+import { grabFrame, decodeBitmap, isIOS, isMobile, nextFrame, releaseWork } from './imageutil.js';
 import { ProjectStore } from './store.js';
 import { computeTrim, TrimEditor } from './trim.js';
 import { isNative, nativePlatform, webPlatform, ScreenRecorder, nativeFileToBlob } from './native.js';
@@ -51,6 +51,7 @@ const mosaic = new Mosaic();
 const view = new View($('#view'), mosaic, () => settings.bgColor);
 const stitcher = new Stitcher(mosaic, settings);
 const store = new ProjectStore(mosaic);
+store.onError = () => toast('作業内容を端末に自動保存できません（空き容量が足りないなど）。閉じる前に［画像を保存］してください', 8000);
 const mini = $('#mini');
 let lastOpt = null;   // 直前の「全体を最適化」（取り消し用）
 let busy = false;
@@ -86,7 +87,7 @@ function updateStats() {
 }
 function setBusy(b) {
   if (b && !busy) keepAwake(true);        // 処理中は画面を消さない（消えると処理が止まるため）
-  if (!b && busy) keepAwake(false);
+  if (!b && busy) { keepAwake(false); releaseWork(); }
   busy = b;
   $('#btnFill').hidden = b || !mosaic.tiles.length || coverage > 0.995;
 }
@@ -106,8 +107,15 @@ mosaic.onChange((kind) => {
 });
 mini.addEventListener('click', () => view.fit());
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') store.flush().catch(() => {});
-  else checkNativePending();
+  if (document.visibilityState === 'hidden') {
+    store.flush().catch(() => {});
+    // 見ていない間は、作り直せる大きな画像を手放す（処理の途中は使うので残す）
+    if (!busy) mosaic.releaseCaches();
+    viewer.trim();
+  } else {
+    if (!busy) view.draw();
+    checkNativePending();
+  }
 });
 
 // ---------- 進捗ダイアログ ----------
@@ -981,6 +989,13 @@ $('#expGo').onclick = async () => {
     setBusy(false);
   }
 };
+// 保存の画面を閉じたら、できた画像を手放す（端末の一覧には入っている）。ダウンロードが始まったばかりかもしれないので、少し待つ
+$('#dlgExport').addEventListener('close', () => {
+  const url = lastUrl;
+  lastUrl = lastFile = lastMeta = null;
+  $('#expResult').hidden = true;
+  if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
+});
 $('#expShare').onclick = async () => {
   if (!lastFile) return;
   try { await navigator.share({ files: [lastFile] }); } catch { /* キャンセル */ }
@@ -1022,18 +1037,17 @@ async function openViewer(blob) {
   clearTimeout(hintTimer);
   hintTimer = setTimeout(() => $('#viewerHint').classList.add('off'), 4000);
   try {
-    await viewer.load(blob);
+    if (!await viewer.load(blob)) return;   // 読み込み中に閉じた・別の画像を開いた
+    $('#viewerLoading').hidden = true;
   } catch (err) {
     console.error(err);
     toast('画像を開けませんでした（形式またはサイズが大きすぎる可能性があります）', 5000);
     closeViewer();
-    return;
-  } finally {
-    $('#viewerLoading').hidden = true;
   }
 }
 function closeViewer() {
   viewer.dispose();
+  $('#viewerLoading').hidden = true;
   $('#viewer').hidden = true;
 }
 // 書き出した画像を、この端末のライブラリにも入れる（［閲覧］の一覧で優先して開ける）
@@ -1051,9 +1065,11 @@ async function saveToLibrary(file, meta) {
 let viewerFromGallery = false;
 const fmtSize = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB');
 const thumbUrls = [];
+let gallerySeq = 0;         // 一覧を開いた・閉じた回数（遅れて届いた古い結果を捨てる）
 let galleryDrive = false;   // 一覧に Googleドライブの中身を出しているか
 const p2 = (n) => String(n).padStart(2, '0');
 async function openGallery(fromDrive = false) {
+  const seq = ++gallerySeq;
   $('#gallery').hidden = false;
   $('#galleryDrive').hidden = !driveEnabled();
   prepareDrive().catch(() => {});
@@ -1067,6 +1083,7 @@ async function openGallery(fromDrive = false) {
     console.warn(e);
     if (fromDrive) return toast(e.message, 6000);   // 今の一覧のまま
   }
+  if (seq !== gallerySeq) return;   // 待っている間に、閉じた・切り替えた
   galleryDrive = fromDrive;
   $('#galleryTitle').textContent = fromDrive ? 'Googleドライブの画像' : '保存した画像';
   $('#galleryDrive').textContent = fromDrive ? 'この端末' : 'ドライブ';
@@ -1129,7 +1146,9 @@ async function openGallery(fromDrive = false) {
   $('#galleryUsage').textContent = u ? `この端末の保存領域：${fmtSize(u.used)} 使用中（上限の目安 ${fmtSize(u.quota)}）` : '';
 }
 function closeGallery() {
+  gallerySeq++;
   $('#gallery').hidden = true;
+  $('#galleryList').innerHTML = '';
   thumbUrls.splice(0).forEach((u) => URL.revokeObjectURL(u));
 }
 $('#btnViewer').onclick = () => openGallery();
@@ -1149,7 +1168,7 @@ $('#viewerZoomIn').onclick = () => viewer.zoomBy(1.6);
 $('#viewerZoomOut').onclick = () => viewer.zoomBy(1 / 1.6);
 $('#viewerFit').onclick = () => viewer.fit();
 $('#viewer100').onclick = () => viewer.actualSize();
-$('#expView').onclick = () => { if (lastFile) { $('#dlgExport').close(); openViewer(lastFile); } };
+$('#expView').onclick = () => { const f = lastFile; if (f) { $('#dlgExport').close(); openViewer(f); } };
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (!$('#viewer').hidden) $('#viewerClose').click();

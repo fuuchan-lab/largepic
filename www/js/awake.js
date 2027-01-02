@@ -9,8 +9,10 @@ let lock = null, want = 0;
 async function acquire() {
   try {
     if (!lock && 'wakeLock' in navigator) {
-      lock = await navigator.wakeLock.request('screen');
-      lock.addEventListener('release', () => { lock = null; });
+      const l = await navigator.wakeLock.request('screen');
+      if (!want || lock) { l.release().catch(() => {}); return; }   // 許可を待つ間に処理が終わった。放さないと、画面が消えないままになる
+      lock = l;
+      l.addEventListener('release', () => { if (lock === l) lock = null; });
     }
   } catch { /* 対応していない・許可されない端末もある */ }
 }

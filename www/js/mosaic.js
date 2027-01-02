@@ -1,8 +1,8 @@
 // 貼り合わせ中の画像（タイル）の集合
 import { perf } from './perf.js';
 import { inAny, fillTileCells, flattenGray } from './mask.js';
-import { grayPadded, decodeCrop, newCanvas, canvasToBlob, isBlank } from './imageutil.js';
-import { setValid } from './register.js';
+import { grayPadded, decodeCrop, newCanvas, canvasToBlob, isBlank, isMobile } from './imageutil.js';
+import { setValid, releaseSpectra } from './register.js';
 
 // 保存してある画像の範囲（モザイクの座標）。フレームの一部だけを保存したタイルは、フレームより小さい
 export const imgRect = (t) => ({ x: t.x + (t.ix || 0), y: t.y + (t.iy || 0), w: t.iw ?? t.w, h: t.ih ?? t.h });
@@ -21,7 +21,9 @@ export class Mosaic {
     this.nextId = 1;
     this.listeners = new Set();
     this.cache = new Map();   // id -> フル解像度 ImageBitmap (LRU)
-    this.cacheMax = 8;
+    this.cachePixels = 0;
+    this.cacheBudget = isMobile ? 24e6 : 64e6;   // 保持する合計画素数の上限（1e6 画素 = 約 4MB）
+    this.frameUse = { ids: new Set(), pixels: 0 };   // いまの画面を描くのに使っている分
     this.loading = new Set();
     this.fullGray = [];       // feat.full を保持しているタイル (LRU)
   }
@@ -55,9 +57,9 @@ export class Mosaic {
     this.fullGray = this.fullGray.filter((t) => !gone.has(t));
     for (const t of gone) {
       t.thumb?.close?.();
-      this.cache.get(t.id)?.close?.();
-      this.cache.delete(t.id);
+      this._drop(t.id);
     }
+    if (!this.tiles.length) releaseSpectra();
     this.changed();
     return gone.size;
   }
@@ -174,9 +176,33 @@ export class Mosaic {
     return createImageBitmap(tile.thumb);
   }
 
+  _drop(id) {
+    const b = this.cache.get(id);
+    if (!b) return;
+    this.cache.delete(id);
+    this.cachePixels -= b.width * b.height;
+    b.close?.();
+  }
+
+  // 作り直せるもの（フル解像度の画像・位置合わせの計算結果）を手放す。画面が隠れたときに呼ぶ
+  releaseCaches() {
+    for (const id of [...this.cache.keys()]) this._drop(id);
+    this.cachePixels = 0;
+    releaseSpectra();
+  }
+
+  // 画面を描き始めるときに呼ぶ
+  beginFrame() { this.frameUse = { ids: new Set(), pixels: 0 }; }
+
   getFullCached(tile) {
     if (tile.fullBad) return null;
     const b = this.cache.get(tile.id);
+    // 1画面で使う分が上限を超えるなら、超えた分はサムネイルのまま表示する
+    // （読み込むと、同じ画面のほかの画像を追い出し、追い出した画像をまた読み込む、が終わらなくなる）
+    const px = (tile.iw ?? tile.w) * (tile.ih ?? tile.h), use = this.frameUse;
+    if (use.pixels + px > this.cacheBudget) return b || null;
+    use.pixels += px;
+    use.ids.add(tile.id);
     if (b) {
       this.cache.delete(tile.id);
       this.cache.set(tile.id, b);
@@ -200,11 +226,12 @@ export class Mosaic {
         this.changed('redraw');
         return;
       }
+      this._drop(tile.id);
       this.cache.set(tile.id, bmp);
-      while (this.cache.size > this.cacheMax) {
-        const [k, v] = this.cache.entries().next().value;
-        v.close?.();
-        this.cache.delete(k);
+      this.cachePixels += bmp.width * bmp.height;
+      for (const id of [...this.cache.keys()]) {
+        if (this.cachePixels <= this.cacheBudget) break;
+        if (!this.frameUse.ids.has(id)) this._drop(id);   // 古いものから。いまの画面で使っているものは残す
       }
       this.changed('redraw');
     }, () => this.loading.delete(tile.id));

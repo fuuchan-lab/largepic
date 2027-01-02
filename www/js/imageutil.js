@@ -45,6 +45,9 @@ function grabFrameImpl(source, sw, sh, crop, masks) {
   return { canvas: work, gray, w: r.w, h: r.h, rect: r, masks: ms };
 }
 
+// 作業用キャンバスの中身（1コマ分の画像）を手放す。取り込みや処理が終わったら呼ぶ
+export function releaseWork() { if (work) work.width = work.height = 0; }
+
 export function grayOf(bitmap) {
   const w = bitmap.width, h = bitmap.height;
   const c = newCanvas(w, h);

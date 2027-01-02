@@ -150,6 +150,11 @@ const SPECTRA_MAX = 128;
 const spectra = [];
 
 // 平均を 0 にし、端をならした画像の FFT
+// 覚えている計算結果をすべて手放す（必要になれば計算し直す）
+export function releaseSpectra() {
+  for (const f of spectra.splice(0)) f._fft = null;
+}
+
 function coarseSpectrum(f, nx, ny) {
   const key = nx + 'x' + ny;
   if (f._fft && f._fft.key === key) return f._fft;

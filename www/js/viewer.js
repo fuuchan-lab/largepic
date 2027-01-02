@@ -29,19 +29,24 @@ export class ImageViewer {
   get minScale() { return Math.min(this.fitScale, 1) * 0.8; }
   get maxScale() { return Math.max(8, this.fitScale * 4); }
 
+  // 戻り値: 開けたら true。読み込んでいる間に閉じられた・別の画像を開いたときは、読んだものを捨てて false
   async load(blob) {
     this.dispose();
+    const seq = this.seq;
     const src = (await isZip(blob)) ? new TiledSource() : new BitmapSource();
     try {
       await src.open(blob);
     } catch (e) {
-      src.dispose?.();
+      src.dispose();
+      if (seq !== this.seq) return false;
       throw e;
     }
+    if (seq !== this.seq) { src.dispose(); return false; }
     this.source = src;
     this.w = src.w; this.h = src.h;
     this.resize();
     this.fit(false);
+    return true;
   }
 
   requestDraw() {
@@ -53,9 +58,14 @@ export class ImageViewer {
   dispose() {
     cancelAnimationFrame(this.raf);
     this.anim = null;
+    this.seq = (this.seq || 0) + 1;
     this.source?.dispose();
     this.source = null;
+    this.canvas.width = this.canvas.height = 0;   // 画面1枚分。次に開くときに大きさを合わせ直す
   }
+
+  // 画面が隠れたとき：いま見えている範囲のタイルだけを残して手放す（続きは、動かしたときに読み直す）
+  trim() { this.source?.trim?.(); }
 
   resize() {
     const dpr = window.devicePixelRatio || 1;

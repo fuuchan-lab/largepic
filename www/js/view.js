@@ -129,6 +129,7 @@ export class View {
     ctx.imageSmoothingQuality = 'high';
     const v = this.visibleRect();
     const box = (t) => { const r = imgRect(t); ctx.strokeRect(sx(r.x), sy(r.y), r.w * s, r.h * s); };   // 絵がある範囲の枠
+    mosaic.beginFrame();
     for (const t of mosaic.tiles) {
       const r = imgRect(t);
       if (!intersects(r, v)) continue;
@@ -139,7 +140,7 @@ export class View {
         ctx.drawImage(img, sx(r.x), sy(r.y), r.w * s, r.h * s);
       } catch {
         // 閉じられた画像など。サムネイルで描き直し、それもだめならこのタイルだけ飛ばす
-        mosaic.cache.delete(t.id);
+        mosaic._drop(t.id);
         try { ctx.drawImage(t.thumb, sx(r.x), sy(r.y), r.w * s, r.h * s); } catch { /* skip */ }
       }
       ctx.globalAlpha = 1;

@@ -1,5 +1,5 @@
 // ビューアの画像の読み込み元：1枚の画像、または分割保存（タイル形式）
-import { newCanvas, decodeBitmap } from './imageutil.js';
+import { newCanvas, decodeBitmap, isMobile } from './imageutil.js';
 import { ZipReader, TILE_FORMAT } from './tiles.js';
 
 const MAX_CANVAS_AREA = 16e6; // iOS Safari のキャンバス上限（約1,677万画素）に収める
@@ -66,7 +66,8 @@ export class TiledSource {
     this.w = m.width; this.h = m.height; this.T = m.tileSize; this.Z = m.levels;
     this.cache = new Map();      // key → ImageBitmap（新しく使ったものが後ろ）
     this.pixels = 0;
-    this.budget = 48e6;          // 保持するタイルの合計画素数の上限（約 190MB）
+    this.budget = isMobile ? 24e6 : 48e6;   // 保持するタイルの合計画素数の上限（約 95MB / 190MB）
+    this.need = 0;               // いまの画面を描くのに要る画素数
     this.pending = new Set();
     this.missing = new Set();    // 空タイル（ファイルにないもの）
     this.alive = true;
@@ -91,12 +92,8 @@ export class TiledSource {
         if (!this.alive) { bmp.close?.(); return; }
         this.cache.set(key, bmp);
         this.pixels += bmp.width * bmp.height;
-        while (this.pixels > this.budget && this.cache.size > 1) {
-          const [k, old] = this.cache.entries().next().value;
-          this.cache.delete(k);
-          this.pixels -= old.width * old.height;
-          old.close?.();
-        }
+        // 1画面に要る分は必ず残す（大きな画面で上限を超えると、読み込みと追い出しが終わらなくなる）
+        this.trim(Math.max(this.budget, this.need));
       } catch (e) {
         console.warn('タイルを読めません', name, e);
         this.missing.add(key);
@@ -105,6 +102,16 @@ export class TiledSource {
         if (this.alive) v.requestDraw();
       }
     })();
+  }
+
+  // 古いものから手放して、合計を limit 画素までにする
+  trim(limit = this.need) {
+    while (this.pixels > limit && this.cache.size > 1) {
+      const [k, old] = this.cache.entries().next().value;
+      this.cache.delete(k);
+      this.pixels -= old.width * old.height;
+      old.close?.();
+    }
   }
 
   get(key) {
@@ -129,6 +136,7 @@ export class TiledSource {
     const tx0 = Math.floor(vx0 * k / T), ty0 = Math.floor(vy0 * k / T);
     const tx1 = Math.min(Math.ceil(lw / T) - 1, Math.floor(vx1 * k / T));
     const ty1 = Math.min(Math.ceil(lh / T) - 1, Math.floor(vy1 * k / T));
+    this.need = (tx1 - tx0 + 1) * (ty1 - ty0 + 1) * T * T * 1.3;   // 仮の表示に使う粗いタイルの分も見込む
     for (let ty = ty0; ty <= ty1; ty++) {
       for (let tx = tx0; tx <= tx1; tx++) {
         const lx = tx * T, ly = ty * T;
