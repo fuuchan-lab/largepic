@@ -99,7 +99,9 @@
   const read = async (url, cache = 'no-cache') => {
     const res = await fetch(url, { cache })
     if (!res.ok) throw new Error(String(res.status))
-    return res.text()
+    // 中身は持ち続けず、指紋だけを覚える（大きなスクリプトの写しでメモリを使わないため）
+    if (!crypto.subtle) return res.text()
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', await res.arrayBuffer())).join()
   }
   let watched
   let baseline
